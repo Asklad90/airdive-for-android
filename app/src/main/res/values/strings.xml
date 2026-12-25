@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AirDive</string>
+    <string name="accessibility_service_label">AirDive Live Screen Control</string>
+    <string name="accessibility_service_description">Allows AirDive to read the screen, capture live frames for Gemini, and perform taps, swipes, and typing when you start a live voice session.</string>
+    <string name="notification_channel_name">AirDive Live Session</string>
+    <string name="notification_channel_desc">Shows while AirDive is actively listening and controlling your screen</string>
+    <string name="start_live_session">Start Live Session</string>
+    <string name="stop_live_session">End Session</string>
+</resources>

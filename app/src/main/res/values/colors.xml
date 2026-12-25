@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Apple-grade OLED Neutral Palette -->
+    <color name="bg_deep">#000000</color>
+    <color name="bg_surface">#0D0D10</color>
+    <color name="bg_card">#151519</color>
+    <color name="bg_elevated">#1E1E24</color>
+    <color name="bg_pressed">#26262E</color>
+
+    <!-- Hairline neutral borders (zero neon outlines) -->
+    <color name="border_subtle">#1FFFFFFF</color>
+    <color name="border_hairline">#14FFFFFF</color>
+
+    <!-- Single Crisp Accent + Semantic States -->
+    <color name="accent_blue">#0A84FF</color>
+    <color name="accent_blue_soft">#220A84FF</color>
+    <color name="accent_emerald">#30D158</color>
+    <color name="accent_amber">#FF9F0A</color>
+    <color name="accent_rose">#FF453A</color>
+    <color name="accent_rose_soft">#26FF453A</color>
+
+    <!-- Legacy aliases kept for compatibility -->
+    <color name="accent_cyan">#0A84FF</color>
+    <color name="accent_indigo">#0A84FF</color>
+
+    <!-- High-legibility Typography Hierarchy -->
+    <color name="text_primary">#FFFFFF</color>
+    <color name="text_secondary">#9898A2</color>
+    <color name="text_muted">#63636C</color>
+
+    <!-- Frosted Dark Glass HUD -->
+    <color name="hud_bg">#EB141418</color>
+</resources>

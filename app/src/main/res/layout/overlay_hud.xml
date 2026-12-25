@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/hudRoot"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:gravity="end"
+    android:orientation="vertical">
+
+    <!-- Compact popup menu (only shown when user taps the 3D floating orb) -->
+    <LinearLayout
+        android:id="@+id/hudMenuCard"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/bg_hud_pill"
+        android:elevation="12dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/btnHudMute"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_hud_btn"
+            android:contentDescription="Mute microphone"
+            android:padding="7dp"
+            android:src="@drawable/ic_mic"
+            android:tint="@color/text_primary" />
+
+        <ImageView
+            android:id="@+id/btnHudType"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_hud_btn"
+            android:contentDescription="Type command"
+            android:padding="7dp"
+            android:src="@drawable/ic_keyboard"
+            android:tint="@color/text_primary" />
+
+        <ImageView
+            android:id="@+id/btnHudPause"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_hud_btn"
+            android:contentDescription="Pause session"
+            android:padding="7dp"
+            android:src="@drawable/ic_pause"
+            android:tint="@color/text_primary" />
+
+        <ImageView
+            android:id="@+id/btnHudStop"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_hud_btn_danger"
+            android:contentDescription="Stop AirDive"
+            android:padding="8dp"
+            android:src="@drawable/ic_stop"
+            android:tint="@color/accent_rose" />
+    </LinearLayout>
+
+    <!-- Minimal inline text command box (shown only when user taps Type) -->
+    <LinearLayout
+        android:id="@+id/hudTextRow"
+        android:layout_width="250dp"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/bg_hud_pill"
+        android:elevation="12dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="6dp"
+        android:visibility="gone">
+
+        <EditText
+            android:id="@+id/hudTextInput"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:hint="Ask AirDive..."
+            android:imeOptions="actionSend"
+            android:inputType="text"
+            android:paddingStart="10dp"
+            android:paddingEnd="8dp"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_muted"
+            android:textSize="12.5sp" />
+
+        <ImageView
+            android:id="@+id/btnHudSend"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_hud_btn"
+            android:contentDescription="Send"
+            android:padding="7dp"
+            android:src="@drawable/ic_send"
+            android:tint="@color/accent_cyan" />
+    </LinearLayout>
+
+    <!-- Safety confirmation card (shown only for risky Send/Pay/Delete actions) -->
+    <LinearLayout
+        android:id="@+id/hudConfirmRow"
+        android:layout_width="244dp"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/bg_hud_pill"
+        android:elevation="14dp"
+        android:orientation="vertical"
+        android:padding="12dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/hudConfirmText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Confirm action?"
+            android:textColor="@color/accent_amber"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="end"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnHudDeny"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_pill_chip"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="Cancel"
+                android:textColor="@color/accent_rose"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnHudAllow"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_pill_chip"
+                android:gravity="center"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:text="Allow"
+                android:textColor="@color/accent_emerald"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Single compact 3D Floating Antigravity Orb (no dangling status/cancel pill) -->
+    <com.airdive.agent.overlay.FloatingOrbView
+        android:id="@+id/hudOrbView"
+        android:layout_width="58dp"
+        android:layout_height="58dp" />
+</LinearLayout>
