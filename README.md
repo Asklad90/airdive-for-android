@@ -2,22 +2,21 @@
 
 AirDive is a native Kotlin **voice and live-screen phone-control copilot for Android 11+** — no root, no PC, and no ADB required. Bring your own **Gemini API key** (Google AI Studio free tier supported) plus an optional free OpenRouter / Groq backup key.
 
-## Highlights (v5.0.0)
+## Highlights (v5.1.0)
 
+- **Phone Intelligence & Capability (Phase 3):**
+  - **Replayable Recipes (0 API calls on repeats):** Automatically saves verified tool sequences after successful runs and replays them locally with `ok && screenChanged` checks, falling back to the model only if the UI diverges (and self-healing stale recipes after 2 failures).
+  - **Durable Tasks:** Persists active multi-step checkpoints to disk so `"continue"` resumes cleanly even across service restarts or reconnects.
+  - **Notify, Don't Tap (`watch_screen` `notify_only=true`):** Watches for any visible text (via Accessibility or offline ML Kit OCR) and fires a high-priority alert notification without tapping, with timeout support and a one-tap **Cancel Task** button.
+  - **Steerable Controls & `"Show me"` Mode:** Ongoing notification adds **Pause/Resume** alongside Mute & Stop; `"Show me where ..."` highlights controls with `annotate_screen` without touching them.
+  - **Per-App Quirks, Spend Guard, Two-Failures-Then-Ask & Paraphrase-Proof FastPath:** Learns per-package tap/scroll hints, enforces a per-session call budget (`"continue"` extends it), routes tree-only ticks to Flash-Lite first, pauses to ask after 2 consecutive failures in the same app, and matches natural paraphrases like `"throw on the torch"`, `"dim the screen"`, or `"fire up spotify"` locally with 0 API calls.
 - **Trust & Instant Stop (Zero Gestures After Stop):**
   - Monotonic **`instructionEpoch`** checked immediately before every gesture and accessibility click; user touch, pause, stop, or Live `ToolCallCancellation` cancels in-flight jobs and aborts queued taps instantaneously, and Smart Turn HTTP requests cancel cleanly via `suspendCancellableCoroutine`.
   - Self-rearming **`VoiceTurnCapture`** keeps the mic listening through continuous/game runs so saying `"stop"` always works.
   - Real-target **`SafetyGuard`** inspects the actual node under `(x,y)` taps, covers `double_tap`, `press_key("enter")`, `watch_screen`, and `repeat_action`, and raises actionable **Allow / Deny** notifications in orb-less Minimal HUD mode.
   - Unified fatal-error teardown with one-tap **Retry** notification and explicit step-limit pause/resume (`"continue"`).
-- **Freshness & Privacy:**
-  - **`PendingFrameGate`** in `LiveScreenStreamEngine` schedules a trailing decode so the last visual transition is never dropped, and only advances frame timestamps once pixels exist.
-  - Continuous live `MediaProjection` streaming while thinking/acting, automatic `VirtualDisplay` reconfiguration on screen rotation, cached Accessibility tree snapshots with depth-limited `quickLoadingProbe()`, carry-forward post-action captures (eliminating double `takeScreenshot()`), and **sensitive password/PIN field masking** before JPEG upload.
-- **Cost & Smoothness:**
-  - **`VisionGate`** sends Accessibility trees alone on rich follow-up screens (cutting image uploads and tokens) with an on-demand **`look {reason}`** tool for visual inspection.
-  - Dedicated `SessionBus.micLevel` and `SessionBus.logs` flows remove 10 Hz Activity log rebuild jank; atomic `SessionBus.update` with async batched disk logging and redacted tool args.
-  - **Bitmap-direct ML Kit OCR** (zero JPEG decode round-trip) and bulk `getPixels()` luma outlines.
-- **Dual Engine, Persistent Tasks, Loading Awareness & Encrypted Secrets:**
-  - Gemini Live + Smart Turn auto-fallback + 0-API-call `LocalFastPath`, `watch_screen`, `repeat_action`, Continuous Game Mode (up to 250 steps), human-patience `LoadingDetector`, and **Android Keystore (AES-256-GCM)** encryption for both saved API keys and Memory secrets.
+- **Freshness, Cost & Security:**
+  - **`PendingFrameGate`** trailing decode, continuous live `MediaProjection` streaming, `VirtualDisplay` rotation reconfigure, cached UI tree + depth-limited `quickLoadingProbe()`, carry-forward post-action captures, sensitive password/PIN masking before upload, **`VisionGate`** tree-only mode + `look {reason}`, decoupled `SessionBus.micLevel` / `SessionBus.logs` flows, bitmap-direct ML Kit OCR, and **Android Keystore (AES-256-GCM)** encryption for both saved API keys and Memory secrets.
 
 ## Quick Setup on Android (11+)
 

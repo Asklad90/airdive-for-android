@@ -104,6 +104,8 @@ class SmartTurnClient {
         activePlan: List<String> = emptyList(),
         treeUnchangedSinceLastStep: Boolean = false,
         continuousMode: Boolean = false,
+        appQuirksHint: String = "",
+        showMeOnly: Boolean = false,
         backupApiKey: String = "",
         backupBaseUrl: String = "",
         backupModelId: String = ""
@@ -114,8 +116,13 @@ class SmartTurnClient {
         val scrubbedHistory = scrubHistoryTurns(historyRecords, maxImagesToKeep = 1)
 
         if (geminiApiKey.isNotBlank()) {
-            val pool = GEMINI_FREE_POOL.filter { (cooldownUntilMs[it] ?: 0L) <= now }
-                .ifEmpty { GEMINI_FREE_POOL }
+            val preferLite = com.airdive.agent.core.SessionBudget.shouldPreferLiteModel(
+                hasScreenshot = !screenshotBase64.isNullOrBlank(),
+                continuousMode = continuousMode
+            )
+            val ordered = orderedPoolFor(preferLite)
+            val pool = ordered.filter { (cooldownUntilMs[it] ?: 0L) <= now }
+                .ifEmpty { ordered }
 
             for (model in pool) {
                 val res = invokeGemini(
@@ -131,7 +138,9 @@ class SmartTurnClient {
                     memoryBlock = memoryBlock,
                     activePlan = activePlan,
                     treeUnchanged = treeUnchangedSinceLastStep,
-                    continuousMode = continuousMode
+                    continuousMode = continuousMode,
+                    appQuirksHint = appQuirksHint,
+                    showMeOnly = showMeOnly
                 )
                 if (res.ok) return res
 
@@ -166,7 +175,9 @@ class SmartTurnClient {
                 memoryBlock = memoryBlock,
                 activePlan = activePlan,
                 treeUnchanged = treeUnchangedSinceLastStep,
-                continuousMode = continuousMode
+                continuousMode = continuousMode,
+                appQuirksHint = appQuirksHint,
+                showMeOnly = showMeOnly
             )
             if (backup.ok) return backup
             lastError = "Backup ($backupModelId): ${backup.error ?: "failed"} | Primary: $lastError"
@@ -210,7 +221,9 @@ class SmartTurnClient {
         memoryBlock: String = "",
         activePlan: List<String>,
         treeUnchanged: Boolean,
-        continuousMode: Boolean = false
+        continuousMode: Boolean = false,
+        appQuirksHint: String = "",
+        showMeOnly: Boolean = false
     ): TurnDecision {
         val contents = JSONArray()
         for (rec in scrubbedHistory) {
@@ -243,7 +256,19 @@ class SmartTurnClient {
             put(
                 JSONObject().put(
                     "text",
-                    buildUserTurnText(userGoal, stepIndex, clockLabel, lastOutcome, screenElements, activePlan, treeUnchanged, continuousMode, screenshotBase64 != null)
+                    buildUserTurnText(
+                        userGoal = userGoal,
+                        stepIndex = stepIndex,
+                        clockLabel = clockLabel,
+                        lastOutcome = lastOutcome,
+                        screenElements = screenElements,
+                        activePlan = activePlan,
+                        treeUnchanged = treeUnchanged,
+                        continuousMode = continuousMode,
+                        hasScreenshot = screenshotBase64 != null,
+                        appQuirksHint = appQuirksHint,
+                        showMeOnly = showMeOnly
+                    )
                 )
             )
             if (!screenshotBase64.isNullOrBlank()) {
@@ -322,7 +347,9 @@ class SmartTurnClient {
         memoryBlock: String = "",
         activePlan: List<String>,
         treeUnchanged: Boolean,
-        continuousMode: Boolean = false
+        continuousMode: Boolean = false,
+        appQuirksHint: String = "",
+        showMeOnly: Boolean = false
     ): TurnDecision {
         val messages = JSONArray()
             .put(JSONObject().put("role", "system").put("content", buildSystemPrompt(allowAllCommands) + memoryBlock))
@@ -354,7 +381,19 @@ class SmartTurnClient {
                     .put("type", "text")
                     .put(
                         "text",
-                        buildUserTurnText(userGoal, stepIndex, clockLabel, lastOutcome, screenElements, activePlan, treeUnchanged, continuousMode, screenshotBase64 != null)
+                        buildUserTurnText(
+                            userGoal = userGoal,
+                            stepIndex = stepIndex,
+                            clockLabel = clockLabel,
+                            lastOutcome = lastOutcome,
+                            screenElements = screenElements,
+                            activePlan = activePlan,
+                            treeUnchanged = treeUnchanged,
+                            continuousMode = continuousMode,
+                            hasScreenshot = screenshotBase64 != null,
+                            appQuirksHint = appQuirksHint,
+                            showMeOnly = showMeOnly
+                        )
                     )
             )
             if (!screenshotBase64.isNullOrBlank()) {
@@ -421,6 +460,14 @@ class SmartTurnClient {
             "gemini-2.5-flash"
         )
 
+        /** Phase 3.6: Routes cheap tree-only / continuous ticks to Flash-Lite first; visual one-shots prefer Flash first. */
+        fun orderedPoolFor(preferLite: Boolean): List<String> {
+            if (preferLite) return GEMINI_FREE_POOL
+            val nonLite = GEMINI_FREE_POOL.filter { !it.contains("lite", ignoreCase = true) }
+            val lite = GEMINI_FREE_POOL.filter { it.contains("lite", ignoreCase = true) }
+            return nonLite + lite
+        }
+
         fun formatSessionClock(elapsedMs: Long): String {
             val totalSecs = (elapsedMs.coerceAtLeast(0L) / 1000L).toInt()
             val mins = totalSecs / 60
@@ -461,10 +508,10 @@ class SmartTurnClient {
             appendLine("3. tap_and_type {target_label, text, press_enter} / type_text {text, press_enter} — for input/search boxes. enter_secret_keypad {name} taps a saved PIN on a custom keypad.")
             appendLine("4. tap {x, y, label, then:[{x, y}]} / double_tap {x, y, label} / long_press {x, y, duration_ms, label} / swipe {start_x, start_y, end_x, end_y, duration_ms} / scroll {direction, amount, x, y} — for game canvases, unlabeled UI, flicks, holds (up to 5000ms), or atomic transient-UI sequences.")
             appendLine("5. Persistent background tasks (0 API calls, run until user says stop):")
-            appendLine("   - watch_screen {targets:[\"OK\",...], interval_ms, cooldown_ms, max_hits, description} — continuously monitors screen and taps any listed popup/button every single time it appears.")
+            appendLine("   - watch_screen {targets:[\"OK\",...], notify_only:false, timeout_seconds:0, interval_ms, cooldown_ms, max_hits, description} — continuously monitors screen and taps any listed popup/button OR (when notify_only=true) alerts the user without tapping.")
             appendLine("   - repeat_action {action_type:\"tap\"|\"swipe\"|\"long_press\"|\"scroll\"|\"press_key\", label, x, y, start_x, start_y, end_x, end_y, duration_ms, direction, amount, key, interval_ms, max_cycles, description} — continuously repeats an action (e.g. keep tapping Attack, keep swiping up, keep holding Run).")
             appendLine("   - stop_task {reason} — stops the active persistent monitor/repeat loop.")
-            appendLine("Other tools: open_app {app_name}, open_url {url}, press_key {key}, system_control {action, level, panel, seconds}, wait {seconds}, look {reason} (requests a fresh screenshot on the next turn if the UI tree alone is not enough).")
+            appendLine("Other tools: open_app {app_name}, open_url {url}, press_key {key}, system_control {action, level, panel, seconds}, annotate_screen {x, y, label} (highlights a control WITHOUT touching it for 'show me' requests), wait {seconds}, look {reason} (requests a fresh screenshot on the next turn if the UI tree alone is not enough).")
             appendLine("Stop tools: done {summary}, uncertain_complete {summary}, stuck {summary}.")
             appendLine()
             appendLine("HUMAN PATIENCE & LOADING AWARENESS (CRITICAL — ACT LIKE A REAL HUMAN):")
@@ -474,7 +521,8 @@ class SmartTurnClient {
             appendLine("- App processing: if you see 'Please wait', 'Processing...', 'Signing in...', 'Verifying...', 'Submitting...', or a spinner -> NEVER re-tap Submit or press Back; call wait {seconds: 2.5}.")
             appendLine()
             appendLine("PERSISTENT TASKS, MONITORING & GAMEPLAY:")
-            appendLine("- Screen monitoring (e.g. 'monitor my screen, click OK whenever a popup comes up and keep clicking it'): call watch_screen {targets:[\"OK\"]} immediately! After watch_screen starts, return done on the next turn only if no further setup is needed (the monitor stays running in the background).")
+            appendLine("- Screen monitoring (e.g. 'monitor my screen, click OK whenever a popup comes up'): call watch_screen {targets:[\"OK\"]} immediately! If the user asks to be notified WITHOUT tapping ('let me know when X appears', 'watch for X without tapping'), set notify_only:true.")
+            appendLine("- 'Show me' requests ('show me where X is', 'highlight the button'): call annotate_screen {x, y, label} to visually highlight the control WITHOUT tapping it, then done.")
             appendLine("- Active repeating actions (e.g. 'keep tapping Attack', 'keep running forward', 'keep swiping'): once on the target screen, call repeat_action with the exact coordinates/label/swipe/hold and interval_ms.")
             appendLine("- Playing games ('open <game> and play it', 'play this game'): open the game if asked, WAIT patiently through all splash/loading screens using wait {seconds: 3.5}, then tap Start/Play/Continue/Retry, and actively play using the screenshot! OpenGL/Unity games have 0–2 screen_elements — NEVER give up or call stuck just because screen_elements is empty. Aim directly from the screenshot using tap, tap.then combos, fast swipe (60–150ms), joystick drag swipe (400–2000ms), or long_press (up to 4000ms). Keep playing turn after turn — do NOT call done after 1 move!")
             appendLine()
@@ -501,12 +549,20 @@ class SmartTurnClient {
             activePlan: List<String>,
             treeUnchanged: Boolean,
             continuousMode: Boolean = false,
-            hasScreenshot: Boolean = true
+            hasScreenshot: Boolean = true,
+            appQuirksHint: String = "",
+            showMeOnly: Boolean = false
         ): String = buildString {
             appendLine("# CURRENT OBSERVATION [$clockLabel] (Step $stepIndex)")
             appendLine("Goal: $userGoal")
+            if (showMeOnly) {
+                appendLine("MODE: SHOW ME ONLY — Do NOT tap or modify anything. Locate the requested control and call annotate_screen {x, y, label} to highlight it, then return done.")
+            }
             if (!hasScreenshot) {
                 appendLine("Observation mode: TREE-ONLY (fast path — call look {reason} if you need to see images/icons).")
+            }
+            if (appQuirksHint.isNotBlank()) {
+                appendLine(appQuirksHint)
             }
             if (continuousMode) {
                 appendLine("MODE: CONTINUOUS / GAMEPLAY — First check if the game/screen is still loading or showing a splash logo/progress bar; if so, call wait {seconds: 3.5} instead of tapping! Once playable, read the screenshot directly for game canvases (ignore sparse screen_elements) and keep playing move by move. Use watch_screen or repeat_action if a steady local loop fits. Do NOT call done after a single move.")

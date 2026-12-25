@@ -32,15 +32,19 @@ import com.airdive.agent.core.LocalFastPath
 import com.airdive.agent.core.OcrScreenMerger
 import com.airdive.agent.core.PersistentTaskRules
 import com.airdive.agent.core.SafetyGuard
+import com.airdive.agent.core.SessionBudget
 import com.airdive.agent.core.SessionBus
 import com.airdive.agent.core.SessionState
 import com.airdive.agent.core.VisualScreenDiff
 import com.airdive.agent.core.VisionGate
 import com.airdive.agent.core.VoiceFastPath
 import com.airdive.agent.accessibility.ActionOutcome
+import com.airdive.agent.data.AppQuirksStore
 import com.airdive.agent.data.MemoryLogic
 import com.airdive.agent.data.MemoryStore
 import com.airdive.agent.data.PrefsManager
+import com.airdive.agent.data.RecipeStore
+import com.airdive.agent.data.TaskStateStore
 import com.airdive.agent.live.GeminiLiveClient
 import com.airdive.agent.live.GeminiLiveProtocol
 import com.airdive.agent.overlay.OverlayHudController
@@ -65,6 +69,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -88,6 +93,10 @@ class AirDiveSessionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var prefs: PrefsManager
     private val memoryStore by lazy { MemoryStore(this) }
+    private val recipeStore by lazy { RecipeStore(File(filesDir, "airdive_recipes.json")) }
+    private val taskStateStore by lazy { TaskStateStore(File(filesDir, "airdive_active_task.json")) }
+    private val appQuirksStore by lazy { AppQuirksStore(File(filesDir, "airdive_app_quirks.json")) }
+    private val sessionBudget = SessionBudget()
     private val ocrEngine by lazy { LocalOcrEngine() }
     private var liveClient: GeminiLiveClient? = null
     private var audioEngine: LiveAudioEngine? = null
@@ -181,6 +190,14 @@ class AirDiveSessionService : Service() {
             }
             ACTION_CONFIRM_DENY -> {
                 resolveNotificationConfirmation(false)
+                return START_STICKY
+            }
+            ACTION_TOGGLE_PAUSE -> {
+                togglePause()
+                return START_STICKY
+            }
+            ACTION_STOP_TASK -> {
+                stopPersistentTask("notification Cancel")
                 return START_STICKY
             }
             ACTION_TOGGLE_MUTE -> {
@@ -299,11 +316,19 @@ class AirDiveSessionService : Service() {
                 isMuted = false
             )
         }
+        sessionBudget.reset()
+        // Phase 3.2: Restore any unfinished durable task checkpoint across restarts
+        taskStateStore.load()?.let { cp ->
+            lastIncompleteGoal = cp.goal
+            lastIncompletePlan = cp.plan
+            SessionBus.log("Restored unfinished task checkpoint: '${cp.goal.take(40)}' (say 'continue' to resume)")
+        }
+
         val engine = prefs.engineMode
-        val meta = "AirDive v5.0.0 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
+        val meta = "AirDive v5.1.0 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
         SessionBus.setSessionMeta(meta)
         SessionBus.log(
-            "Starting AirDive v5.0.0 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
+            "Starting AirDive v5.1.0 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
         )
 
         // Attach system-trusted Accessibility canvas (FLAG_NOT_TOUCHABLE + FLAG_KEEP_SCREEN_ON)
@@ -1497,18 +1522,31 @@ class AirDiveSessionService : Service() {
                     if (targetsList.isEmpty()) {
                         response.put("ok", false).put("error", "Provide at least one target label in targets=[...].")
                     } else {
+                        val notifyOnly = call.args.optBoolean("notify_only", false)
+                        val timeoutSecs = call.args.optLong("timeout_seconds", 0L).coerceIn(0L, 3600L)
+                        val defaultMaxHits = if (notifyOnly) 1 else 0
                         val spec = PersistentTaskRules.MonitorSpec(
                             targets = targetsList.take(8),
                             intervalMs = call.args.optLong("interval_ms", 350L).coerceIn(150L, 5000L),
                             cooldownMs = call.args.optLong("cooldown_ms", 700L).coerceIn(250L, 5000L),
-                            maxHits = call.args.optInt("max_hits", 0).coerceAtLeast(0),
-                            description = call.args.optString("description").ifBlank { "Watching: ${targetsList.joinToString("/")}" }
+                            maxHits = call.args.optInt("max_hits", defaultMaxHits).coerceAtLeast(0),
+                            description = call.args.optString("description").ifBlank {
+                                if (notifyOnly) "Notify on: ${targetsList.joinToString("/")}"
+                                else "Watching: ${targetsList.joinToString("/")}"
+                            },
+                            notifyOnly = notifyOnly,
+                            timeoutMs = timeoutSecs * 1000L
                         )
                         startScreenMonitor(spec)
                         response.put("ok", true)
-                            .put("status", "monitoring_started")
+                            .put("status", if (notifyOnly) "notify_watch_started" else "monitoring_started")
+                            .put("notify_only", notifyOnly)
                             .put("targets", JSONArray(spec.targets))
-                            .put("message", "Persistent monitor active for ${spec.targets.joinToString(", ")}. Runs locally until user says stop.")
+                            .put(
+                                "message",
+                                if (notifyOnly) "Watch-only notifier active for ${spec.targets.joinToString(", ")}. Will alert without tapping."
+                                else "Persistent monitor active for ${spec.targets.joinToString(", ")}. Runs locally until user says stop."
+                            )
                     }
                     needsPostState = false
                 }
@@ -1790,22 +1828,28 @@ class AirDiveSessionService : Service() {
             return
         }
 
-        // Phase 0.5: Resume an incomplete task that paused at the step cap when user says "continue"
+        // Phase 0.5 & 3.2: Resume an incomplete durable task (survives restarts/reconnects) when user says "continue"
         val lowerCmd = command.trim().lowercase()
         val isResumeCmd = lowerCmd in setOf("continue", "keep going", "resume", "resume task", "carry on", "go on")
-        val savedGoal = lastIncompleteGoal
-        val savedPlan = lastIncompletePlan
-        val effectiveGoal = if (isResumeCmd && !savedGoal.isNullOrBlank()) {
-            SessionBus.log("Resuming paused task -> $savedGoal")
+        val diskCheckpoint = if (isResumeCmd && lastIncompleteGoal.isNullOrBlank()) taskStateStore.load() else null
+        val savedGoal = lastIncompleteGoal ?: diskCheckpoint?.goal
+        val savedPlan = if (lastIncompletePlan.isNotEmpty()) lastIncompletePlan else diskCheckpoint?.plan.orEmpty()
+        val isResuming = isResumeCmd && !savedGoal.isNullOrBlank()
+        val effectiveGoal = if (isResuming) {
+            if (!sessionBudget.canSpendModelCall()) {
+                val newLim = sessionBudget.extend()
+                SessionBus.log("Extended session budget -> $newLim model calls")
+            }
+            SessionBus.log("Resuming durable task -> $savedGoal")
             lastIncompleteGoal = null
             lastIncompletePlan = emptyList()
-            savedGoal
+            savedGoal!!
         } else {
             lastIncompleteGoal = null
             lastIncompletePlan = emptyList()
             command
         }
-        val resumePlan = if (isResumeCmd && !savedGoal.isNullOrBlank()) savedPlan else emptyList()
+        val resumePlan = if (isResuming) savedPlan else emptyList()
 
         val continuousGoal = PersistentTaskRules.isContinuousOrGameGoal(effectiveGoal)
         smartTurnJob?.cancel()
@@ -1815,19 +1859,26 @@ class AirDiveSessionService : Service() {
                 voiceTurnCapture?.setBusy(true)
             }
             try {
-                if (resumePlan.isEmpty()) {
+                if (!isResuming) {
                     // 1. Try 0-API-call LocalFastPath (including quick screen monitors & repeat loops)
                     if (tryLocalFastPath(effectiveGoal)) {
                         return@launch
                     }
-                    // 2. Speculative app pre-open if multi-step ("Open GitHub and search...", "Open Subway Surfers and play")
-                    val preApp = VoiceFastPath.detectPreOpenApp(effectiveGoal, isFinal = false)
-                    if (preApp != null) {
-                        AirDiveAccessibilityService.instance?.let { acc ->
-                            val (ok, detail) = acc.openAppByName(preApp)
-                            if (ok && !detail.contains("already open", ignoreCase = true)) {
-                                SessionBus.log("Fast-path pre-opened $preApp ($detail)")
-                                acc.awaitUiSettled(minMs = 150L, quietMs = 180L, maxMs = 550L)
+                    // 2. Skip speculative pre-open if a saved zero-API recipe exists for this exact goal
+                    val accNow = AirDiveAccessibilityService.instance
+                    val hasRecipe = accNow != null &&
+                        !continuousGoal &&
+                        !PersistentTaskRules.isShowMeIntent(effectiveGoal) &&
+                        recipeStore.findMatch(effectiveGoal, accNow.latestSnapshot().packageName) != null
+                    if (!hasRecipe) {
+                        val preApp = VoiceFastPath.detectPreOpenApp(effectiveGoal, isFinal = false)
+                        if (preApp != null) {
+                            accNow?.let { acc ->
+                                val (ok, detail) = acc.openAppByName(preApp)
+                                if (ok && !detail.contains("already open", ignoreCase = true)) {
+                                    SessionBus.log("Fast-path pre-opened $preApp ($detail)")
+                                    acc.awaitUiSettled(minMs = 150L, quietMs = 180L, maxMs = 550L)
+                                }
                             }
                         }
                     }
@@ -1850,25 +1901,45 @@ class AirDiveSessionService : Service() {
 
     private fun startScreenMonitor(spec: PersistentTaskRules.MonitorSpec) {
         persistentTaskJob?.cancel()
-        val label = spec.description.ifBlank { "Watching: ${spec.targets.joinToString("/")}" }
+        val modeVerb = if (spec.notifyOnly) "Watch-only (notify)" else "Watching"
+        val label = spec.description.ifBlank { "$modeVerb: ${spec.targets.joinToString("/")}" }
         activeTaskSummary = label
-        SessionBus.log("Persistent monitor started (0 API calls) -> targets=${spec.targets.joinToString(", ")} every ${spec.intervalMs}ms")
-        AirDiveAccessibilityService.instance?.showMessagePill("Monitoring: ${spec.targets.joinToString("/")}")
+        SessionBus.log(
+            "Persistent monitor started (0 API calls, notifyOnly=${spec.notifyOnly}) -> targets=${spec.targets.joinToString(", ")} every ${spec.intervalMs}ms"
+        )
+        AirDiveAccessibilityService.instance?.showMessagePill(
+            if (spec.notifyOnly) "Watching (notify): ${spec.targets.joinToString("/")}"
+            else "Monitoring: ${spec.targets.joinToString("/")}"
+        )
         SessionBus.update {
             it.copy(
                 state = SessionState.LISTENING,
-                statusText = "Watching",
-                agentCaption = "Watching for ${spec.targets.joinToString(" / ")} — say 'stop' anytime"
+                statusText = if (spec.notifyOnly) "Waiting" else "Watching",
+                agentCaption = if (spec.notifyOnly) {
+                    "Will notify when ${spec.targets.joinToString(" / ")} appears (no taps) — say 'stop' to cancel"
+                } else {
+                    "Watching for ${spec.targets.joinToString(" / ")} — say 'stop' anytime"
+                }
             )
         }
-        updateNotification("Watching: ${spec.targets.joinToString("/")} • Say 'stop' to cancel")
+        updateWatcherNotification(
+            if (spec.notifyOnly) "Waiting to notify: ${spec.targets.joinToString("/")} • Tap Cancel to stop"
+            else "Watching: ${spec.targets.joinToString("/")} • Tap Cancel to stop"
+        )
 
         var launchedJob: Job? = null
         launchedJob = serviceScope.launch {
             var hits = 0
             var scanTick = 0
+            val startedAtMs = System.currentTimeMillis()
             try {
                 while (isActive && !userRequestedStop.get()) {
+                    if (spec.timeoutMs > 0L && System.currentTimeMillis() - startedAtMs >= spec.timeoutMs) {
+                        SessionBus.log("Monitor timed out after ${spec.timeoutMs / 1000L}s ($label)")
+                        AirDiveAccessibilityService.instance?.showMessagePill("Watch timed out")
+                        SessionBus.update { it.copy(agentCaption = "Watch timed out: $label") }
+                        break
+                    }
                     if (isPaused.get()) {
                         delay(300L)
                         continue
@@ -1881,22 +1952,27 @@ class AirDiveSessionService : Service() {
                     scanTick++
                     val match = acc.findAnyElementByTexts(spec.targets)
                     var hitLabel: String? = null
-                    var clicked = false
+                    var triggered = false
                     if (match != null) {
                         hitLabel = match.label
-                        val blockedBySafety = !prefs.allowAllCommands && prefs.requireSafetyConfirm &&
-                            SafetyGuard.evaluate("watch_screen", hitLabel).requiresConfirmation
-                        if (blockedBySafety) {
-                            SessionBus.log("Monitor skipped high-risk target '$hitLabel' (SafetyGuard)")
-                            delay(spec.cooldownMs.coerceIn(250L, 5000L))
-                            continue
-                        }
-                        clicked = toolMutex.withLock {
-                            isToolExecuting.set(true)
-                            try {
-                                acc.clickElement(match).ok
-                            } finally {
-                                isToolExecuting.set(false)
+                        if (spec.notifyOnly) {
+                            // Phase 3.3: Watch-only mode — alert the user WITHOUT tapping!
+                            triggered = true
+                        } else {
+                            val blockedBySafety = !prefs.allowAllCommands && prefs.requireSafetyConfirm &&
+                                SafetyGuard.evaluate("watch_screen", hitLabel).requiresConfirmation
+                            if (blockedBySafety) {
+                                SessionBus.log("Monitor skipped high-risk target '$hitLabel' (SafetyGuard)")
+                                delay(spec.cooldownMs.coerceIn(250L, 5000L))
+                                continue
+                            }
+                            triggered = toolMutex.withLock {
+                                isToolExecuting.set(true)
+                                try {
+                                    acc.clickElement(match).ok
+                                } finally {
+                                    isToolExecuting.set(false)
+                                }
                             }
                         }
                     } else if (scanTick % 3 == 0 && acc.latestSnapshot().elements.count { it.interactive } <= 4) {
@@ -1916,36 +1992,52 @@ class AirDiveSessionService : Service() {
                         val ocrHit = OcrScreenMerger.findMatchingTarget(ocrItems, spec.targets)
                         if (ocrHit != null) {
                             hitLabel = "${ocrHit.text} (OCR)"
-                            val blockedBySafety = !prefs.allowAllCommands && prefs.requireSafetyConfirm &&
-                                SafetyGuard.evaluate("watch_screen", ocrHit.text).requiresConfirmation
-                            if (blockedBySafety) {
-                                SessionBus.log("Monitor skipped high-risk OCR target '${ocrHit.text}' (SafetyGuard)")
-                                delay(spec.cooldownMs.coerceIn(250L, 5000L))
-                                continue
-                            }
-                            clicked = toolMutex.withLock {
-                                isToolExecuting.set(true)
-                                try {
-                                    acc.tapNormalizedRaw(ocrHit.normX.toFloat(), ocrHit.normY.toFloat(), ocrHit.text).ok
-                                } finally {
-                                    isToolExecuting.set(false)
+                            if (spec.notifyOnly) {
+                                triggered = true
+                            } else {
+                                val blockedBySafety = !prefs.allowAllCommands && prefs.requireSafetyConfirm &&
+                                    SafetyGuard.evaluate("watch_screen", ocrHit.text).requiresConfirmation
+                                if (blockedBySafety) {
+                                    SessionBus.log("Monitor skipped high-risk OCR target '${ocrHit.text}' (SafetyGuard)")
+                                    delay(spec.cooldownMs.coerceIn(250L, 5000L))
+                                    continue
+                                }
+                                triggered = toolMutex.withLock {
+                                    isToolExecuting.set(true)
+                                    try {
+                                        acc.tapNormalizedRaw(ocrHit.normX.toFloat(), ocrHit.normY.toFloat(), ocrHit.text).ok
+                                    } finally {
+                                        isToolExecuting.set(false)
+                                    }
                                 }
                             }
                         }
                     }
-                    if (clicked && hitLabel != null) {
+                    if (triggered && hitLabel != null) {
                         hits++
-                        SessionBus.log("Monitor hit #$hits -> tapped '$hitLabel'")
-                        SessionBus.update {
-                            it.copy(
-                                statusText = "Watching ($hits)",
-                                agentCaption = "Auto-tapped '$hitLabel' ($hits)"
-                            )
+                        if (spec.notifyOnly) {
+                            SessionBus.log("Watch-only alert #$hits -> spotted '$hitLabel' (no tap)")
+                            showWatchAlertNotification(hitLabel, label)
+                            acc.showMessagePill("Spotted: $hitLabel")
+                            SessionBus.update {
+                                it.copy(
+                                    statusText = "Spotted",
+                                    agentCaption = "Spotted '$hitLabel' (notify-only — did not tap)"
+                                )
+                            }
+                        } else {
+                            SessionBus.log("Monitor hit #$hits -> tapped '$hitLabel'")
+                            SessionBus.update {
+                                it.copy(
+                                    statusText = "Watching ($hits)",
+                                    agentCaption = "Auto-tapped '$hitLabel' ($hits)"
+                                )
+                            }
+                            updateWatcherNotification("Watching: ${spec.targets.joinToString("/")} ($hits hits)")
                         }
-                        updateNotification("Watching: ${spec.targets.joinToString("/")} ($hits hits)")
                         if (spec.maxHits > 0 && hits >= spec.maxHits) {
-                            SessionBus.log("Monitor finished after $hits hits")
-                            acc.showMessagePill("Done ($hits hits)")
+                            SessionBus.log("Monitor finished after $hits hit(s)")
+                            if (!spec.notifyOnly) acc.showMessagePill("Done ($hits hits)")
                             break
                         }
                         delay(spec.cooldownMs.coerceIn(250L, 5000L))
@@ -2120,6 +2212,7 @@ class AirDiveSessionService : Service() {
 
         val action = LocalFastPath.match(command) ?: return false
         val acc = AirDiveAccessibilityService.instance ?: return false
+        sessionBudget.recordFastPathHit()
         SessionBus.log("LocalFastPath (0 API calls) -> $action")
 
         return toolMutex.withLock {
@@ -2167,6 +2260,65 @@ class AirDiveSessionService : Service() {
         }
     }
 
+    /**
+     * Phase 3.1 — Replayable Recipes (0 API calls when the screen matches).
+     * Replays a previously verified action sequence step-by-step, checking `ok && screenChanged`
+     * on each step. Falls back seamlessly to the model from the current screen if any step diverges.
+     */
+    private suspend fun tryReplayRecipe(userGoal: String, acc: AirDiveAccessibilityService): Boolean {
+        val currentPkg = acc.latestSnapshot().packageName
+        val recipe = recipeStore.findMatch(userGoal, currentPkg) ?: return false
+        SessionBus.log("Recipe match (${recipe.steps.size} steps, 0 API calls) -> '${recipe.displayGoal}'")
+        SessionBus.update {
+            it.copy(
+                state = SessionState.ACTING,
+                statusText = "Replaying recipe",
+                agentCaption = "Replaying saved steps (0 API calls)..."
+            )
+        }
+        val replayEpoch = acc.instructionEpoch.get()
+        for ((idx, step) in recipe.steps.withIndex()) {
+            if (!serviceScope.isActive || userRequestedStop.get() || isPaused.get() || userInterruptedBatch.get()) {
+                return true
+            }
+            val args = try {
+                JSONObject(step.argsJson)
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            val outcome = toolMutex.withLock {
+                isToolExecuting.set(true)
+                try {
+                    executeToolCall(
+                        call = GeminiLiveProtocol.FunctionCall(
+                            id = "rcp-${idx + 1}",
+                            name = step.tool,
+                            args = args
+                        ),
+                        bypassLoopGuard = false,
+                        fastSettle = false,
+                        expectedEpoch = replayEpoch
+                    )
+                } finally {
+                    isToolExecuting.set(false)
+                }
+            }
+            val verified = outcome.ok && (!step.expectScreenChange || outcome.screenChanged)
+            if (!verified) {
+                recipeStore.recordReplayOutcome(recipe, succeeded = false)
+                SessionBus.log("Recipe step ${idx + 1}/${recipe.steps.size} (${step.tool}) diverged — handing off to model")
+                return false
+            }
+            sessionBudget.recordRecipeStepReplayed()
+        }
+        recipeStore.recordReplayOutcome(recipe, succeeded = true)
+        taskStateStore.clear()
+        SessionBus.log("Recipe completed cleanly (${recipe.steps.size} steps, 0 API calls) | ${sessionBudget.summaryBadge()}")
+        acc.showMessagePill("Done (recipe • 0 API)")
+        SessionBus.update { it.copy(agentCaption = "Done (${recipe.steps.size} steps replayed locally)") }
+        return true
+    }
+
     private suspend fun runSmartTurnGoal(userGoal: String, initialPlan: List<String> = emptyList()) {
         val acc = AirDiveAccessibilityService.instance
         if (acc == null) {
@@ -2174,15 +2326,24 @@ class AirDiveSessionService : Service() {
             return
         }
         val continuousMode = PersistentTaskRules.isContinuousOrGameGoal(userGoal)
+        val showMeOnly = !continuousMode && PersistentTaskRules.isShowMeIntent(userGoal)
         val maxSteps = if (continuousMode) MAX_CONTINUOUS_STEPS else MAX_SMART_TURN_STEPS
+
+        // Phase 3.1: Replay verified saved recipe locally (0 API calls!) before invoking any model
+        if (initialPlan.isEmpty() && !continuousMode && !showMeOnly) {
+            if (tryReplayRecipe(userGoal, acc)) return
+        }
+
         if (continuousMode) {
             isContinuousSmartTurn.set(true)
             activeTaskSummary = userGoal.take(36)
             SessionBus.log("Continuous / Game Mode active (up to $maxSteps steps — say 'stop' anytime)")
-            updateNotification("Active task: ${userGoal.take(30)} • Say 'stop' to cancel")
+            updateWatcherNotification("Active task: ${userGoal.take(30)} • Tap Cancel to stop")
         }
 
         val historyRecords = mutableListOf<SmartTurnClient.TurnRecord>()
+        val recordedSteps = mutableListOf<RecipeStore.RecipeStep>()
+        val startPackage = acc.latestSnapshot().packageName
         val goalStartMs = System.currentTimeMillis()
         var activePlan: List<String> = initialPlan.take(5)
         var prevTreeSig: Int? = null
@@ -2191,6 +2352,8 @@ class AirDiveSessionService : Service() {
         var lastStepFailedOrUnchanged = false
         var forceLookNextStep = false
         var finishedCleanly = false
+        var consecutiveAppFailures = 0
+        var lastFailPackage = ""
         userInterruptedBatch.set(false)
 
         try {
@@ -2334,6 +2497,34 @@ class AirDiveSessionService : Service() {
                 prevTreeSig = snap.signature
                 prevVisualOutline = visualOutline
 
+                // Phase 3.6: Per-session Spend Guard
+                if (!sessionBudget.canSpendModelCall()) {
+                    lastIncompleteGoal = userGoal
+                    lastIncompletePlan = activePlan
+                    taskStateStore.save(
+                        TaskStateStore.TaskCheckpoint(
+                            goal = userGoal,
+                            plan = activePlan,
+                            stepIndex = step,
+                            lastScreenSignature = snap.signature,
+                            lastPackageName = snap.packageName,
+                            pauseReason = "budget_limit"
+                        )
+                    )
+                    val msg = "Session budget reached (${sessionBudget.summaryBadge()}) — say 'continue' to add +${SessionBudget.EXTENSION_INCREMENT}"
+                    SessionBus.log(msg)
+                    acc.showMessagePill("Budget limit — say 'continue'")
+                    SessionBus.update {
+                        it.copy(state = SessionState.LISTENING, statusText = "Budget cap", agentCaption = msg)
+                    }
+                    finishedCleanly = true
+                    return
+                }
+
+                // Phase 3.5: Learned per-app quirks injected into prompt
+                val quirksHint = appQuirksStore.promptHintFor(snap.packageName)
+                sessionBudget.recordModelCall(withImage = screenshot != null)
+
                 val decision = smartTurnClient.decideNextAction(
                     geminiApiKey = prefs.apiKey,
                     userGoal = userGoal,
@@ -2347,6 +2538,8 @@ class AirDiveSessionService : Service() {
                     activePlan = activePlan,
                     treeUnchangedSinceLastStep = treeUnchanged,
                     continuousMode = continuousMode,
+                    appQuirksHint = quirksHint,
+                    showMeOnly = showMeOnly,
                     backupApiKey = prefs.backupApiKey,
                     backupBaseUrl = prefs.backupBaseUrl,
                     backupModelId = prefs.backupModelId
@@ -2384,12 +2577,18 @@ class AirDiveSessionService : Service() {
                     finishedCleanly = true
                     lastIncompleteGoal = null
                     lastIncompletePlan = emptyList()
+                    taskStateStore.clear()
+                    if (stopTool == "done" && !continuousMode && !showMeOnly && recordedSteps.isNotEmpty()) {
+                        if (recipeStore.saveSuccessfulRun(userGoal, startPackage, recordedSteps)) {
+                            SessionBus.log("Saved replayable recipe (${recordedSteps.size} steps) for future 0-API repeats")
+                        }
+                    }
                     val label = when (stopTool) {
                         "uncertain_complete" -> decision.message.ifBlank { "Finished (please check screen)" }
                         "stuck" -> decision.message.ifBlank { "Unable to proceed further" }
                         else -> decision.message.ifBlank { "Done" }
                     }
-                    SessionBus.log("Smart Turn $stopTool [$clockLabel] (${decision.modelUsed}): $label")
+                    SessionBus.log("Smart Turn $stopTool [$clockLabel] (${decision.modelUsed}) | ${sessionBudget.summaryBadge()}: $label")
                     if (label.isNotBlank()) {
                         acc.showMessagePill(label)
                     }
@@ -2416,13 +2615,87 @@ class AirDiveSessionService : Service() {
                     }
                 }
 
+                // Phase 3.5: Learn per-app quirks from every action outcome
+                appQuirksStore.recordOutcome(
+                    packageName = snap.packageName,
+                    toolName = decision.tool,
+                    ok = outcome.ok,
+                    screenChanged = outcome.screenChanged
+                )
+
                 // If the model launched a zero-API-call persistent monitor or repeater, hand off cleanly!
                 if (stopTool in setOf("watch_screen", "repeat_action") && outcome.ok) {
                     finishedCleanly = true
                     lastIncompleteGoal = null
                     lastIncompletePlan = emptyList()
+                    taskStateStore.clear()
                     SessionBus.log("Handed off continuous goal to local background runner ($stopTool)")
                     return
+                }
+
+                // Phase 3.1: Record verified replayable step
+                if (outcome.ok && !continuousMode && !showMeOnly && stopTool !in setOf("look", "annotate_screen")) {
+                    recordedSteps.add(
+                        RecipeStore.RecipeStep(
+                            tool = decision.tool,
+                            argsJson = decision.args.toString(),
+                            expectedPackage = outcome.postSnap?.packageName.orEmpty(),
+                            expectScreenChange = stopTool != "wait"
+                        )
+                    )
+                }
+
+                // Phase 3.2: Persist durable checkpoint after every step
+                if (!continuousMode) {
+                    taskStateStore.save(
+                        TaskStateStore.TaskCheckpoint(
+                            goal = userGoal,
+                            plan = activePlan,
+                            stepIndex = step,
+                            lastScreenSignature = outcome.postSnap?.signature ?: snap.signature,
+                            lastPackageName = outcome.postSnap?.packageName ?: snap.packageName
+                        )
+                    )
+                }
+
+                // Phase 3.7: Two failures in the same app, then stop and ask the user
+                if (!continuousMode && stopTool !in setOf("wait", "look", "annotate_screen")) {
+                    if (!outcome.ok || !outcome.screenChanged) {
+                        if (snap.packageName == lastFailPackage) {
+                            consecutiveAppFailures++
+                        } else {
+                            lastFailPackage = snap.packageName
+                            consecutiveAppFailures = 1
+                        }
+                        if (consecutiveAppFailures >= 2) {
+                            lastIncompleteGoal = userGoal
+                            lastIncompletePlan = activePlan
+                            taskStateStore.save(
+                                TaskStateStore.TaskCheckpoint(
+                                    goal = userGoal,
+                                    plan = activePlan,
+                                    stepIndex = step,
+                                    lastScreenSignature = outcome.postSnap?.signature ?: snap.signature,
+                                    lastPackageName = snap.packageName,
+                                    pauseReason = "two_consecutive_failures"
+                                )
+                            )
+                            val askMsg = "2 tries didn't work here — tap it yourself or tell me what to try next"
+                            SessionBus.log("Two consecutive failed/no-effect steps in ${snap.packageName} — pausing to ask user")
+                            acc.showMessagePill("Need help — 2 tries failed")
+                            SessionBus.update {
+                                it.copy(
+                                    state = SessionState.LISTENING,
+                                    statusText = "Need input",
+                                    agentCaption = askMsg
+                                )
+                            }
+                            finishedCleanly = true
+                            return
+                        }
+                    } else {
+                        consecutiveAppFailures = 0
+                    }
                 }
 
                 forceLookNextStep = (stopTool == "look")
@@ -2455,10 +2728,20 @@ class AirDiveSessionService : Service() {
                 }
             }
 
-            // Phase 0.5: Explicit end state if we hit the step cap without finishing
+            // Phase 0.5 & 3.2: Explicit durable pause state if we hit the step cap without finishing
             if (!finishedCleanly && !userRequestedStop.get() && !isPaused.get() && !userInterruptedBatch.get()) {
                 lastIncompleteGoal = userGoal
                 lastIncompletePlan = activePlan
+                taskStateStore.save(
+                    TaskStateStore.TaskCheckpoint(
+                        goal = userGoal,
+                        plan = activePlan,
+                        stepIndex = maxSteps,
+                        lastScreenSignature = prevTreeSig ?: 0,
+                        lastPackageName = acc.latestSnapshot().packageName,
+                        pauseReason = "step_limit"
+                    )
+                )
                 val msg = "Paused after $maxSteps steps — say 'continue' to keep going"
                 SessionBus.log("Reached step limit ($maxSteps) for '${userGoal.take(40)}' — say 'continue' to resume")
                 acc.showMessagePill("Paused ($maxSteps steps) — say 'continue'")
@@ -2659,6 +2942,12 @@ class AirDiveSessionService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val pauseIntent = PendingIntent.getService(
+            this,
+            6,
+            Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val muteIntent = PendingIntent.getService(
             this,
             2,
@@ -2671,6 +2960,7 @@ class AirDiveSessionService : Service() {
             Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val pauseLabel = if (isPaused.get()) "Resume" else "Pause"
         val muteLabel = if (isMuted.get()) "Unmute" else "Mute"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -2678,6 +2968,7 @@ class AirDiveSessionService : Service() {
             .setContentText(content)
             .setOngoing(true)
             .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, pauseLabel, pauseIntent)
             .addAction(android.R.drawable.ic_lock_silent_mode, muteLabel, muteIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .build()
@@ -2686,6 +2977,57 @@ class AirDiveSessionService : Service() {
     private fun updateNotification(content: String) {
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, buildNotification(content))
+    }
+
+    /** Phase 3.3/3.4: Ongoing notification for active watch/continuous tasks with one-tap Cancel. */
+    private fun updateWatcherNotification(content: String) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val cancelTaskIntent = PendingIntent.getService(
+            this,
+            7,
+            Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_STOP_TASK },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("AirDive Active Monitor")
+            .setContentText(content)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel Task", cancelTaskIntent)
+            .addAction(android.R.drawable.ic_lock_power_off, "Stop All", stopIntent)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notif)
+    }
+
+    /** Phase 3.3: High-priority alert when a notify-only watch target appears on screen. */
+    private fun showWatchAlertNotification(targetLabel: String, desc: String) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CONFIRM_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("AirDive Spotted: $targetLabel")
+            .setContentText("$desc — appeared on screen (no tap performed)")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(WATCH_ALERT_NOTIFICATION_ID, notif)
     }
 
     /** Phase 0.4: Error notification with one-tap Retry & Stop actions after fatal teardown. */
@@ -2757,6 +3099,8 @@ class AirDiveSessionService : Service() {
         const val ACTION_START = "com.airdive.agent.ACTION_START"
         const val ACTION_STOP = "com.airdive.agent.ACTION_STOP"
         const val ACTION_TOGGLE_MUTE = "com.airdive.agent.ACTION_TOGGLE_MUTE"
+        const val ACTION_TOGGLE_PAUSE = "com.airdive.agent.ACTION_TOGGLE_PAUSE"
+        const val ACTION_STOP_TASK = "com.airdive.agent.ACTION_STOP_TASK"
         const val ACTION_RETRY = "com.airdive.agent.ACTION_RETRY"
         const val ACTION_CONFIRM_ALLOW = "com.airdive.agent.ACTION_CONFIRM_ALLOW"
         const val ACTION_CONFIRM_DENY = "com.airdive.agent.ACTION_CONFIRM_DENY"
@@ -2767,6 +3111,7 @@ class AirDiveSessionService : Service() {
         private const val CONFIRM_CHANNEL_ID = "airdive_confirm_channel"
         private const val NOTIFICATION_ID = 4041
         private const val CONFIRM_NOTIFICATION_ID = 4042
+        private const val WATCH_ALERT_NOTIFICATION_ID = 4043
         private const val MAX_RECONNECT_ATTEMPTS = 15
         private const val MAX_SMART_TURN_STEPS = 18
         private const val MAX_CONTINUOUS_STEPS = 250

@@ -691,19 +691,21 @@ AUTO-EXECUTE ALL COMMANDS (ENABLED BY USER):
         list.put(
             decl(
                 name = "watch_screen",
-                description = "Start a persistent background screen monitor (0 API calls) that watches continuously and immediately taps any matching popup/button text every single time it appears (e.g. 'OK', 'Allow', 'Skip', 'Claim', 'Retry'), repeating indefinitely until the user says stop.",
+                description = "Start a persistent background screen monitor (0 API calls) that watches continuously and either taps any matching popup/button text every time it appears OR (when notify_only=true) notifies the user without tapping, until timeout or the user says stop.",
                 properties = JSONObject()
                     .put(
                         "targets",
                         JSONObject()
                             .put("type", "ARRAY")
-                            .put("description", "List of visible button/popup texts to watch for and tap whenever they appear (e.g. ['OK'], ['Skip', 'Close']).")
+                            .put("description", "List of visible button/popup/status texts to watch for (e.g. ['OK'], ['Skip', 'Close'], ['Download complete']).")
                             .put("items", JSONObject().put("type", "STRING"))
                     )
+                    .put("notify_only", prop("BOOLEAN", "If true, notify the user when any target appears WITHOUT tapping it (default false)."))
+                    .put("timeout_seconds", prop("INTEGER", "Optional timeout in seconds (0 = unlimited, default 0)."))
                     .put("interval_ms", prop("INTEGER", "Scan interval in milliseconds (default 350, range 150..5000)."))
                     .put("cooldown_ms", prop("INTEGER", "Delay after tapping before scanning again so the popup finishes dismissing (default 700)."))
-                    .put("max_hits", prop("INTEGER", "Optional maximum number of taps (0 = unlimited until stopped, default 0)."))
-                    .put("description", prop("STRING", "Short human-readable label (e.g. 'Auto-click OK popups').")),
+                    .put("max_hits", prop("INTEGER", "Optional maximum number of hits (0 = unlimited until stopped; defaults to 1 when notify_only=true)."))
+                    .put("description", prop("STRING", "Short human-readable label (e.g. 'Auto-click OK popups' or 'Notify on Download complete').")),
                 required = listOf("targets")
             )
         )

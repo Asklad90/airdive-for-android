@@ -16,7 +16,9 @@ object PersistentTaskRules {
         val intervalMs: Long = 350L,
         val cooldownMs: Long = 700L,
         val maxHits: Int = 0, // 0 = unlimited until user stops
-        val description: String = ""
+        val description: String = "",
+        val notifyOnly: Boolean = false, // Phase 3.3: alert user without tapping
+        val timeoutMs: Long = 0L // 0 = no timeout
     )
 
     data class RepeatSpec(
@@ -74,7 +76,18 @@ object PersistentTaskRules {
     private val MONITOR_TRIGGER_WORDS = listOf(
         "monitor", "watch", "keep clicking", "keep tapping", "keep pressing",
         "auto click", "autoclick", "auto tap", "autotap", "whenever", "if it comes back",
-        "every time", "pops up", "pop up", "popup"
+        "every time", "pops up", "pop up", "popup", "notify me when", "let me know when",
+        "alert me when", "tell me when"
+    )
+
+    private val NOTIFY_ONLY_MARKERS = listOf(
+        "notify me", "let me know", "alert me", "tell me when",
+        "don't tap", "dont tap", "do not tap", "don't click", "dont click", "do not click",
+        "without tapping", "without clicking", "just notify", "watch only"
+    )
+
+    private val NOTIFY_TARGET_REGEX = Regex(
+        """(?:watch for|wait for|notify me when|let me know when|alert me when|tell me when)\s+(?:the\s+)?["']?([a-z0-9][a-z0-9\s/\-]{0,28})["']?"""
     )
 
     private val CLICK_TARGET_REGEX = Regex(
@@ -83,7 +96,9 @@ object PersistentTaskRules {
 
     private val TRAILING_CLAUSE_CUTOFFS = listOf(
         " if ", " when ", " whenever ", " every ", " again", " repeatedly",
-        " continuously", " forever", " until ", " and keep", " and ", " button",
+        " continuously", " forever", " until ", " and keep", " and notify", " and let",
+        " and alert", " and tell", " and ", " button", " appears", " shows up", " pops up",
+        " comes up", " without ", " don't ", " dont ", " do not ",
         " popup", " pop up", " dialog", " prompt", " alert", " on my screen", " on screen"
     )
 
@@ -92,6 +107,20 @@ object PersistentTaskRules {
         "the screen", "popup", "pop up", "pop-up", "dialog", "something",
         "anything", "game", "the game", "forward", "running", "playing"
     )
+
+    private val SHOW_ME_PREFIXES = listOf(
+        "show me where", "show me how to", "show me the ", "point to ", "highlight ",
+        "where is the ", "where is "
+    )
+
+    /**
+     * Phase 3.4: Detects "Show me" requests where AirDive should highlight the target control
+     * using `annotate_screen` WITHOUT touching/tapping it.
+     */
+    fun isShowMeIntent(utterance: String): Boolean {
+        val clean = normalize(utterance)
+        return SHOW_ME_PREFIXES.any { clean.startsWith(it) }
+    }
 
     /**
      * Returns true when the user wants to stop the currently running persistent monitor,
@@ -131,11 +160,9 @@ object PersistentTaskRules {
     }
 
     /**
-     * Parses direct screen-monitor commands into a 0-API-call [MonitorSpec], e.g.:
-     * "monitor my screen, a pop up would come up click OK and keep clicking ok if it comes back"
-     * -> MonitorSpec(targets=["OK"])
-     *
-     * Returns null if the command first requires opening an app or needs AI vision reasoning.
+     * Parses direct screen-monitor commands into a 0-API-call [MonitorSpec], including
+     * both auto-tap monitors ("click OK whenever it pops up") and Phase 3.3 watch-only
+     * notifications ("let me know when Download complete appears without tapping").
      */
     fun parseQuickMonitor(utterance: String): MonitorSpec? {
         val clean = normalize(utterance)
@@ -148,25 +175,28 @@ object PersistentTaskRules {
         // Pure scroll/swipe repeaters are handled by parseQuickRepeat
         if (clean.contains("keep scrolling") || clean.contains("keep swiping")) return null
 
+        val notifyOnly = NOTIFY_ONLY_MARKERS.any { clean.contains(it) }
         val extracted = linkedSetOf<String>()
-        for (match in CLICK_TARGET_REGEX.findAll(clean)) {
-            var candidate = match.groupValues[1].trim()
-            for (cut in TRAILING_CLAUSE_CUTOFFS) {
-                val idx = candidate.indexOf(cut)
-                if (idx >= 0) {
-                    candidate = candidate.substring(0, idx).trim()
+        val regexToUse = if (notifyOnly) listOf(NOTIFY_TARGET_REGEX, CLICK_TARGET_REGEX) else listOf(CLICK_TARGET_REGEX)
+        for (rx in regexToUse) {
+            for (match in rx.findAll(clean)) {
+                var candidate = match.groupValues[1].trim()
+                for (cut in TRAILING_CLAUSE_CUTOFFS) {
+                    val idx = candidate.indexOf(cut)
+                    if (idx >= 0) {
+                        candidate = candidate.substring(0, idx).trim()
+                    }
+                }
+                val parts = candidate.split(Regex("""\s+or\s+|\s*,\s*"""))
+                for (part in parts) {
+                    val p = part.trim().trim('"', '\'', '.', '!', '?')
+                    if (p.length in 1..26 && p !in GENERIC_NON_LABELS && p.any { it.isLetterOrDigit() }) {
+                        val pretty = if (p == "ok") "OK" else p.replaceFirstChar { it.uppercaseChar() }
+                        extracted.add(pretty)
+                    }
                 }
             }
-            // Split "skip or close" / "ok or allow" into multiple watched targets
-            val parts = candidate.split(Regex("""\s+or\s+|\s*,\s*"""))
-            for (part in parts) {
-                val p = part.trim().trim('"', '\'', '.', '!', '?')
-                if (p.length in 1..22 && p !in GENERIC_NON_LABELS && p.any { it.isLetterOrDigit() }) {
-                    // Preserve common uppercase labels cleanly (OK -> OK)
-                    val pretty = if (p == "ok") "OK" else p.replaceFirstChar { it.uppercaseChar() }
-                    extracted.add(pretty)
-                }
-            }
+            if (extracted.isNotEmpty()) break
         }
 
         if (extracted.isEmpty()) return null
@@ -175,8 +205,14 @@ object PersistentTaskRules {
             targets = targets,
             intervalMs = 350L,
             cooldownMs = 700L,
-            maxHits = 0,
-            description = "Watch for ${targets.joinToString(" / ")}"
+            maxHits = if (notifyOnly) 1 else 0,
+            description = if (notifyOnly) {
+                "Notify on ${targets.joinToString(" / ")}"
+            } else {
+                "Watch for ${targets.joinToString(" / ")}"
+            },
+            notifyOnly = notifyOnly,
+            timeoutMs = if (notifyOnly) 10 * 60_000L else 0L
         )
     }
 
