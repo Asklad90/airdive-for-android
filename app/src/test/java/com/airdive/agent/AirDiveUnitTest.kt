@@ -619,6 +619,7 @@ class AirDiveUnitTest {
             com.airdive.agent.core.SessionBus.clearLogs()
             com.airdive.agent.core.SessionBus.setSessionMeta("AirDive v4.2.1 | session-1")
             com.airdive.agent.core.SessionBus.log("Action -> long_press(500, 500)")
+            com.airdive.agent.core.SessionBus.flushSync()
 
             val savedFile = java.io.File(dir, "airdive_activity_history.log")
             assertTrue("History file should exist on disk", savedFile.exists())

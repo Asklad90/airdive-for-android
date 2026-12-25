@@ -372,9 +372,19 @@ class OverlayHudController(
         d?.complete(allowed)
     }
 
-    fun updateSnapshot(snapshot: SessionSnapshot) {
+    @Volatile
+    private var lastState: SessionState = SessionState.IDLE
+
+    fun updateMicLevel(level: Float) {
         mainHandler.post {
-            orbView?.update(snapshot.state, snapshot.micLevel)
+            orbView?.update(lastState, level)
+        }
+    }
+
+    fun updateSnapshot(snapshot: SessionSnapshot) {
+        lastState = snapshot.state
+        mainHandler.post {
+            orbView?.update(snapshot.state, com.airdive.agent.core.SessionBus.micLevel.value)
 
             muteBtn?.setImageResource(if (snapshot.isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic)
             muteBtn?.setColorFilter(

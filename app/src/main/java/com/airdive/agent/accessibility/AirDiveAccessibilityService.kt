@@ -71,6 +71,11 @@ class AirDiveAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var lastSnapshot: ScreenElementsSnapshot? = null
+    private val lastSnapshotUiTs = AtomicLong(-1L)
+    private val lastSnapshotGen = AtomicLong(-1L)
+    private val lastSnapshotAtMs = AtomicLong(0L)
+    @Volatile private var lastSnapshotW = 0
+    @Volatile private var lastSnapshotH = 0
 
     @Volatile
     private var lastVisualOutline: ByteArray? = null
@@ -80,6 +85,30 @@ class AirDiveAccessibilityService : AccessibilityService() {
 
     /** Monotonic epoch bumped on human touch, app switch, or rotation (JoyRide generation pattern). */
     val inputGeneration = AtomicLong(0L)
+
+    /**
+     * Phase 0.1 hard stop invariant: bumped on every Stop, Pause, user interrupt, ToolCallCancellation,
+     * or new user command. Every gesture & node click re-checks [armedInstructionEpoch] immediately
+     * before dispatching to Android and aborts if the epoch moved.
+     */
+    val instructionEpoch = AtomicLong(1L)
+    private val armedInstructionEpoch = AtomicLong(-1L)
+
+    fun bumpInstructionEpoch(): Long = instructionEpoch.incrementAndGet()
+
+    fun armInstructionEpoch(epoch: Long) {
+        armedInstructionEpoch.set(epoch)
+    }
+
+    fun clearArmedInstructionEpoch() {
+        armedInstructionEpoch.set(-1L)
+    }
+
+    fun isEpochStillValid(): Boolean {
+        val armed = armedInstructionEpoch.get()
+        return armed < 0L || instructionEpoch.get() == armed
+    }
+
     private val agentGestureInFlight = AtomicBoolean(false)
     private val lastAgentGestureEndUptimeMs = AtomicLong(0L)
 
@@ -101,6 +130,9 @@ class AirDiveAccessibilityService : AccessibilityService() {
     var onUserTouchInterrupt: (() -> Unit)? = null
 
     @Volatile
+    var onScreenConfigChanged: ((Int, Int, Int) -> Unit)? = null
+
+    @Volatile
     var gestureGuard: GestureGuard? = null
 
     @Volatile
@@ -116,7 +148,10 @@ class AirDiveAccessibilityService : AccessibilityService() {
         super.onConfigurationChanged(newConfig)
         inputGeneration.incrementAndGet()
         lastSnapshot = null
+        lastSnapshotAtMs.set(0L)
         lastUiChangeMs.set(System.currentTimeMillis())
+        val (w, h) = getScreenSize()
+        onScreenConfigChanged?.invoke(w, h, resources.displayMetrics.densityDpi)
     }
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
@@ -285,12 +320,37 @@ class AirDiveAccessibilityService : AccessibilityService() {
         return bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
     }
 
-    fun inspectScreenElements(): ScreenElementsSnapshot {
+    fun inspectScreenElements(forceRefresh: Boolean = false): ScreenElementsSnapshot {
         val (w, h) = getScreenSize()
+        val uiTs = lastUiChangeMs.get()
+        val gen = inputGeneration.get()
+        val now = System.currentTimeMillis()
+        val cached = lastSnapshot
+        if (!forceRefresh && cached != null &&
+            lastSnapshotUiTs.get() == uiTs &&
+            lastSnapshotGen.get() == gen &&
+            lastSnapshotW == w &&
+            lastSnapshotH == h &&
+            (now - lastSnapshotAtMs.get()) < 450L
+        ) {
+            return cached
+        }
         val (targetRoot, stateContext) = resolveForegroundWindowAndContext(w, h)
         val snapshot = UiTreeExtractor.extract(targetRoot, w, h, stateContext)
         lastSnapshot = snapshot
+        lastSnapshotUiTs.set(uiTs)
+        lastSnapshotGen.set(gen)
+        lastSnapshotW = w
+        lastSnapshotH = h
+        lastSnapshotAtMs.set(now)
         return snapshot
+    }
+
+    /** Phase 1.3: Ultra-fast depth-limited loading probe (max 180 nodes / depth 12) for polling loops. */
+    fun quickLoadingProbe(): com.airdive.agent.core.LoadingDetector.LoadingSignal {
+        val (w, h) = getScreenSize()
+        val root = findNonSelfRoot()
+        return UiTreeExtractor.quickLoadingProbe(root, w, h)
     }
 
     fun latestSnapshot(): ScreenElementsSnapshot = lastSnapshot ?: inspectScreenElements()
@@ -301,6 +361,26 @@ class AirDiveAccessibilityService : AccessibilityService() {
         findNonSelfRoot()?.packageName?.toString().orEmpty()
 
     fun findElementById(id: Int): UiElement? = lastSnapshot?.elements?.firstOrNull { it.id == id }
+
+    /** Phase 0.3: Resolves the real interactive element underneath normalized (x,y) so SafetyGuard inspects the true button label. */
+    fun findElementAtNormalized(normX: Float, normY: Float): UiElement? {
+        val snap = inspectScreenElements()
+        val (w, h) = getScreenSize()
+        val pt = CoordinateMapper.normToPixel(normX, normY, w, h)
+        val hit = TargetResolver.snapPoint(pt.x, pt.y, toTargets(snap), w * 0.03f) ?: return null
+        return snap.elements.firstOrNull { it.id == hit.id }
+    }
+
+    /** Phase 0.3: Finds a visible high-risk submit/send button on screen (used when press_key('enter') might send a message/payment). */
+    fun findVisibleHighRiskActionLabel(): String? {
+        val snap = inspectScreenElements()
+        for (el in snap.elements) {
+            if (!el.clickable || !el.enabled) continue
+            val risk = com.airdive.agent.core.SafetyGuard.evaluate("tap_element", el.label)
+            if (risk.requiresConfirmation) return el.label
+        }
+        return null
+    }
 
     /**
      * Waits until the foreground app stops changing (no accessibility events for [quietMs]),
@@ -317,9 +397,9 @@ class AirDiveAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Patient human-like wait (0 API calls): while the foreground browser, app, or game reports
-     * an active loading indicator (ProgressBar, browser "Stop loading", "Loading..." / "Please wait"),
-     * waits calmly up to [maxWaitMs] until loading finishes, then lets newly painted UI settle briefly.
+     * Patient human-like wait (0 API calls) using fast [quickLoadingProbe] (Phase 1.3): while the
+     * foreground browser, app, or game reports an active loading indicator, waits calmly up to
+     * [maxWaitMs] until loading finishes, then extracts one fresh snapshot.
      */
     suspend fun awaitLoadingComplete(
         maxWaitMs: Long = 8000L,
@@ -327,26 +407,25 @@ class AirDiveAccessibilityService : AccessibilityService() {
         onStillLoading: ((String) -> Unit)? = null,
         isCancelled: () -> Boolean = { false }
     ): ScreenElementsSnapshot {
-        var snap = inspectScreenElements()
-        if (!snap.stateContext.isLoading) return snap
+        var sig = quickLoadingProbe()
+        if (!sig.isLoading) return inspectScreenElements()
 
         val start = System.currentTimeMillis()
         var announced = false
         while (System.currentTimeMillis() - start < maxWaitMs && !isCancelled()) {
             if (!announced) {
                 announced = true
-                onStillLoading?.invoke(snap.stateContext.loadingReason)
+                onStillLoading?.invoke(sig.reason)
             }
             delay(pollMs)
             if (isCancelled()) break
-            snap = inspectScreenElements()
-            if (!snap.stateContext.isLoading) {
-                // Give freshly rendered page/app content a brief moment to settle
+            sig = quickLoadingProbe()
+            if (!sig.isLoading) {
                 awaitUiSettled(minMs = 180L, quietMs = 200L, maxMs = 600L)
-                return inspectScreenElements()
+                return inspectScreenElements(forceRefresh = true)
             }
         }
-        return snap
+        return inspectScreenElements(forceRefresh = true)
     }
 
     private fun toTargets(snap: ScreenElementsSnapshot): List<TargetResolver.Target> =
@@ -479,12 +558,18 @@ class AirDiveAccessibilityService : AccessibilityService() {
      * 2. Only falls back to ACTION_CLICK on that exact node if the gesture was cancelled.
      */
     suspend fun clickElement(el: UiElement): ActionOutcome {
+        if (!isEpochStillValid()) {
+            return ActionOutcome(false, "Aborted stale tap (instruction epoch changed)", el, "aborted_epoch")
+        }
         val cx = el.bounds.exactCenterX()
         val cy = el.bounds.exactCenterY()
         showTapEffect(cx, cy, el.label)
         val ok = dispatchTapPixels(cx, cy, 45L)
         if (ok) {
             return ActionOutcome(true, "Tapped \"${el.label}\"", el, "gesture")
+        }
+        if (!isEpochStillValid()) {
+            return ActionOutcome(false, "Aborted stale node click (instruction epoch changed)", el, "aborted_epoch")
         }
         val node = el.node
         if (node != null && runCatching { node.refresh() }.getOrDefault(false) &&
@@ -1159,12 +1244,46 @@ class AirDiveAccessibilityService : AccessibilityService() {
      * no cluttered yellow boxes covering icons) and updates the lightweight 48x96 visual outline
      * for pixel-accurate `screen_changed` detection even inside WebViews/Flutter/canvas apps.
      */
+    data class CapturedScreenFrame(
+        val jpegBase64: String?,
+        val visualOutline: ByteArray?,
+        val bitmapCopy: Bitmap? = null
+    )
+
+    private val sensitiveMaskPaint = Paint().apply {
+        color = Color.parseColor("#111114")
+        style = Paint.Style.FILL
+    }
+
     suspend fun captureScreenJpegBase64(
         shortEdgePx: Int = 540,
         jpegQuality: Int = 60,
         waitIfThrottled: Boolean = false,
         drawMarks: Boolean = false
-    ): String? {
+    ): String? = captureScreenFrame(
+        shortEdgePx = shortEdgePx,
+        jpegQuality = jpegQuality,
+        waitIfThrottled = waitIfThrottled,
+        drawMarks = drawMarks,
+        encodeJpeg = true,
+        keepBitmap = false
+    )?.jpegBase64
+
+    /**
+     * Captures a crisp 540px short-edge screenshot with:
+     * - Phase 1.5 sensitive-field masking (password/PIN boxes painted dark before upload)
+     * - Phase 2.3 optional direct Bitmap passthrough for zero-redecode OCR
+     * - Phase 2.4 fast bulk `getPixels()` luma outline
+     */
+    suspend fun captureScreenFrame(
+        shortEdgePx: Int = 540,
+        jpegQuality: Int = 60,
+        waitIfThrottled: Boolean = false,
+        drawMarks: Boolean = false,
+        encodeJpeg: Boolean = true,
+        keepBitmap: Boolean = false,
+        sensitiveRects: List<Rect> = emptyList()
+    ): CapturedScreenFrame? {
         val now = System.currentTimeMillis()
         val elapsed = now - lastScreenshotMs.get()
         if (elapsed < 1030L) {
@@ -1206,55 +1325,52 @@ class AirDiveAccessibilityService : AccessibilityService() {
         val softBmp = withTimeoutOrNull(2800L) { bmpDeferred.await() } ?: return null
 
         return withContext(Dispatchers.Default) {
+            var drawable: Bitmap? = null
             try {
-                val (screenW, _) = getScreenSize()
+                val (screenW, screenH) = getScreenSize()
                 val (targetW, targetH) = EditorGuard.captureDimensions(softBmp.width, softBmp.height, shortEdgePx)
                 val scaled = if (softBmp.width != targetW || softBmp.height != targetH) {
                     Bitmap.createScaledBitmap(softBmp, targetW, targetH, true).also { softBmp.recycle() }
                 } else {
                     softBmp
                 }
-                val drawable = if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
+                drawable = if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
 
-                // Update lightweight 48x96 grayscale visual outline (skipping top 7% status bar)
-                lastVisualOutline = extractVisualOutline(drawable)
+                val outline = com.airdive.agent.screen.LiveScreenStreamEngine.extractOutlineBulk(drawable)
+                lastVisualOutline = outline
+
+                // Phase 1.5: Mask password/PIN fields before JPEG encoding or OCR
+                val rectsToMask = sensitiveRects.ifEmpty { lastSnapshot?.stateContext?.sensitiveRects.orEmpty() }
+                if (rectsToMask.isNotEmpty()) {
+                    com.airdive.agent.screen.LiveScreenStreamEngine.maskSensitiveRegions(
+                        drawable, rectsToMask, screenW, screenH, sensitiveMaskPaint
+                    )
+                }
 
                 if (drawMarks) {
                     val snap = inspectScreenElements()
                     drawSetOfMarks(drawable, snap, drawable.width.toFloat() / screenW.toFloat())
                 }
 
-                val out = ByteArrayOutputStream()
-                drawable.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-                drawable.recycle()
-                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                val b64 = if (encodeJpeg) {
+                    val out = ByteArrayOutputStream()
+                    drawable.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+                    Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                } else null
+
+                val returnedBmp = if (keepBitmap) {
+                    val pass = drawable
+                    drawable = null // caller takes ownership
+                    pass
+                } else null
+
+                CapturedScreenFrame(b64, outline, returnedBmp)
             } catch (_: Exception) {
                 null
+            } finally {
+                drawable?.let { if (!it.isRecycled) it.recycle() }
             }
         }
-    }
-
-    /** Samples a 48x96 luminance grid below the status bar for fast pixel-level change detection (<1ms). */
-    private fun extractVisualOutline(bmp: Bitmap): ByteArray {
-        val w = bmp.width
-        val h = bmp.height
-        val topY = (h * 0.07f).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
-        val usableH = (h - topY).coerceAtLeast(1)
-        val out = ByteArray(VisualScreenDiff.GRID_SIZE)
-        var idx = 0
-        for (gy in 0 until VisualScreenDiff.GRID_H) {
-            val py = (topY + ((gy + 0.5f) * usableH / VisualScreenDiff.GRID_H).toInt()).coerceIn(0, h - 1)
-            for (gx in 0 until VisualScreenDiff.GRID_W) {
-                val px = (((gx + 0.5f) * w / VisualScreenDiff.GRID_W).toInt()).coerceIn(0, w - 1)
-                val c = bmp.getPixel(px, py)
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                // Standard Rec.601 luma
-                out[idx++] = (((r * 77) + (g * 150) + (b * 29)) shr 8).toByte()
-            }
-        }
-        return out
     }
 
     private fun drawSetOfMarks(bmp: Bitmap, snap: ScreenElementsSnapshot, scale: Float) {
@@ -1303,9 +1419,15 @@ class AirDiveAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun dispatchGestureAwait(gesture: GestureDescription, x: Float, y: Float): Boolean {
+        // Phase 0.1 hard invariant: NEVER dispatch a gesture if Stop/interrupt bumped the epoch!
+        if (!isEpochStillValid()) return false
         val guard = gestureGuard
         // Wait until the HUD is truly non-touchable and out of the way before injecting
         guard?.beforeAgentGesture(x, y)
+        if (!isEpochStillValid()) {
+            guard?.afterAgentGesture()
+            return false
+        }
         agentGestureInFlight.set(true)
         return try {
             val deferred = CompletableDeferred<Boolean>()

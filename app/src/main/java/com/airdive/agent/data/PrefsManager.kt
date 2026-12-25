@@ -9,8 +9,20 @@ class PrefsManager(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     var apiKey: String
-        get() = prefs.getString(KEY_API_KEY, "")?.trim().orEmpty()
-        set(value) = prefs.edit().putString(KEY_API_KEY, value.trim()).apply()
+        get() {
+            val raw = prefs.getString(KEY_API_KEY, "")?.trim().orEmpty()
+            if (raw.isEmpty()) return ""
+            val plain = DeviceCrypto.decryptPref(raw).trim()
+            // Transparently migrate legacy plaintext key to Keystore AES-GCM
+            if (plain.isNotEmpty() && !DeviceCrypto.isEncrypted(raw)) {
+                prefs.edit().putString(KEY_API_KEY, DeviceCrypto.encryptPref(plain)).apply()
+            }
+            return plain
+        }
+        set(value) {
+            val clean = value.trim()
+            prefs.edit().putString(KEY_API_KEY, if (clean.isEmpty()) "" else DeviceCrypto.encryptPref(clean)).apply()
+        }
 
     var modelId: String
         get() = prefs.getString(KEY_MODEL_ID, DEFAULT_MODEL_ID)?.trim().orEmpty()
@@ -90,8 +102,19 @@ class PrefsManager(context: Context) {
      * automatically if all Gemini free-tier models hit quota.
      */
     var backupApiKey: String
-        get() = prefs.getString(KEY_BACKUP_API_KEY, "")?.trim().orEmpty()
-        set(value) = prefs.edit().putString(KEY_BACKUP_API_KEY, value.trim()).apply()
+        get() {
+            val raw = prefs.getString(KEY_BACKUP_API_KEY, "")?.trim().orEmpty()
+            if (raw.isEmpty()) return ""
+            val plain = DeviceCrypto.decryptPref(raw).trim()
+            if (plain.isNotEmpty() && !DeviceCrypto.isEncrypted(raw)) {
+                prefs.edit().putString(KEY_BACKUP_API_KEY, DeviceCrypto.encryptPref(plain)).apply()
+            }
+            return plain
+        }
+        set(value) {
+            val clean = value.trim()
+            prefs.edit().putString(KEY_BACKUP_API_KEY, if (clean.isEmpty()) "" else DeviceCrypto.encryptPref(clean)).apply()
+        }
 
     var backupBaseUrl: String
         get() = prefs.getString(KEY_BACKUP_BASE_URL, DEFAULT_BACKUP_BASE_URL)?.trim().orEmpty()

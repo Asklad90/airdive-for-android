@@ -745,7 +745,7 @@ class MainActivity : AppCompatActivity() {
     private fun observeSessionState() {
         lifecycleScope.launch {
             SessionBus.snapshot.collect { snap ->
-                binding.heroOrb.update(snap.state, snap.micLevel)
+                binding.heroOrb.update(snap.state, SessionBus.micLevel.value)
 
                 val running = snap.state != SessionState.IDLE && snap.state != SessionState.ERROR
                 if (running) {
@@ -767,11 +767,19 @@ class MainActivity : AppCompatActivity() {
                     binding.btnToggleSession.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.bg_deep))
                     updateIdleHeroStatus()
                 }
-
-                binding.tvLogs.text = if (snap.logs.isEmpty()) {
+            }
+        }
+        lifecycleScope.launch {
+            SessionBus.micLevel.collect { level ->
+                binding.heroOrb.update(SessionBus.snapshot.value.state, level)
+            }
+        }
+        lifecycleScope.launch {
+            SessionBus.logs.collect { logs ->
+                binding.tvLogs.text = if (logs.isEmpty()) {
                     "No session activity yet."
                 } else {
-                    snap.logs.takeLast(120).joinToString("\n")
+                    logs.takeLast(120).joinToString("\n")
                 }
             }
         }

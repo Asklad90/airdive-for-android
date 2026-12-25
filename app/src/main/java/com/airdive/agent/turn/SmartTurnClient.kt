@@ -1,13 +1,21 @@
 package com.airdive.agent.turn
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Zero-idle-burn turn-based REST vision agent for AirDive.
@@ -55,7 +63,35 @@ class SmartTurnClient {
         cooldownUntilMs.clear()
     }
 
-    fun decideNextAction(
+    /** Cancellable OkHttp execution: immediately aborts the underlying socket call on Stop/cancel. */
+    private suspend fun executeCancellable(req: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = http.newCall(req)
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_: Throwable) {
+                }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        try {
+                            response.close()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            })
+        }
+
+    suspend fun decideNextAction(
         geminiApiKey: String,
         userGoal: String,
         stepIndex: Int,
@@ -161,7 +197,7 @@ class SmartTurnClient {
         }
     }
 
-    private fun invokeGemini(
+    private suspend fun invokeGemini(
         apiKey: String,
         model: String,
         userGoal: String,
@@ -207,7 +243,7 @@ class SmartTurnClient {
             put(
                 JSONObject().put(
                     "text",
-                    buildUserTurnText(userGoal, stepIndex, clockLabel, lastOutcome, screenElements, activePlan, treeUnchanged, continuousMode)
+                    buildUserTurnText(userGoal, stepIndex, clockLabel, lastOutcome, screenElements, activePlan, treeUnchanged, continuousMode, screenshotBase64 != null)
                 )
             )
             if (!screenshotBase64.isNullOrBlank()) {
@@ -242,7 +278,7 @@ class SmartTurnClient {
             .build()
 
         return try {
-            http.newCall(req).execute().use { resp ->
+            executeCancellable(req).use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val isQuota = resp.code == 429 ||
@@ -265,12 +301,14 @@ class SmartTurnClient {
                     .orEmpty()
                 parseDecisionJson(text, modelUsed = model)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             TurnDecision(ok = false, modelUsed = model, error = e.message ?: "Network error")
         }
     }
 
-    private fun invokeOpenAiEndpoint(
+    private suspend fun invokeOpenAiEndpoint(
         apiKey: String,
         baseUrl: String,
         model: String,
@@ -316,7 +354,7 @@ class SmartTurnClient {
                     .put("type", "text")
                     .put(
                         "text",
-                        buildUserTurnText(userGoal, stepIndex, clockLabel, lastOutcome, screenElements, activePlan, treeUnchanged, continuousMode)
+                        buildUserTurnText(userGoal, stepIndex, clockLabel, lastOutcome, screenElements, activePlan, treeUnchanged, continuousMode, screenshotBase64 != null)
                     )
             )
             if (!screenshotBase64.isNullOrBlank()) {
@@ -344,7 +382,7 @@ class SmartTurnClient {
             .build()
 
         return try {
-            http.newCall(req).execute().use { resp ->
+            executeCancellable(req).use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val isQuota = resp.code == 429 || raw.contains("quota", ignoreCase = true) || raw.contains("rate", ignoreCase = true)
@@ -363,6 +401,8 @@ class SmartTurnClient {
                     .orEmpty()
                 parseDecisionJson(text, modelUsed = model)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             TurnDecision(ok = false, modelUsed = model, error = e.message ?: "Backup network error")
         }
@@ -424,7 +464,7 @@ class SmartTurnClient {
             appendLine("   - watch_screen {targets:[\"OK\",...], interval_ms, cooldown_ms, max_hits, description} — continuously monitors screen and taps any listed popup/button every single time it appears.")
             appendLine("   - repeat_action {action_type:\"tap\"|\"swipe\"|\"long_press\"|\"scroll\"|\"press_key\", label, x, y, start_x, start_y, end_x, end_y, duration_ms, direction, amount, key, interval_ms, max_cycles, description} — continuously repeats an action (e.g. keep tapping Attack, keep swiping up, keep holding Run).")
             appendLine("   - stop_task {reason} — stops the active persistent monitor/repeat loop.")
-            appendLine("Other tools: open_app {app_name}, open_url {url}, press_key {key}, system_control {action, level, panel, seconds}, wait {seconds}.")
+            appendLine("Other tools: open_app {app_name}, open_url {url}, press_key {key}, system_control {action, level, panel, seconds}, wait {seconds}, look {reason} (requests a fresh screenshot on the next turn if the UI tree alone is not enough).")
             appendLine("Stop tools: done {summary}, uncertain_complete {summary}, stuck {summary}.")
             appendLine()
             appendLine("HUMAN PATIENCE & LOADING AWARENESS (CRITICAL — ACT LIKE A REAL HUMAN):")
@@ -460,10 +500,14 @@ class SmartTurnClient {
             screenElements: String,
             activePlan: List<String>,
             treeUnchanged: Boolean,
-            continuousMode: Boolean = false
+            continuousMode: Boolean = false,
+            hasScreenshot: Boolean = true
         ): String = buildString {
             appendLine("# CURRENT OBSERVATION [$clockLabel] (Step $stepIndex)")
             appendLine("Goal: $userGoal")
+            if (!hasScreenshot) {
+                appendLine("Observation mode: TREE-ONLY (fast path — call look {reason} if you need to see images/icons).")
+            }
             if (continuousMode) {
                 appendLine("MODE: CONTINUOUS / GAMEPLAY — First check if the game/screen is still loading or showing a splash logo/progress bar; if so, call wait {seconds: 3.5} instead of tapping! Once playable, read the screenshot directly for game canvases (ignore sparse screen_elements) and keep playing move by move. Use watch_screen or repeat_action if a steady local loop fits. Do NOT call done after a single move.")
             }

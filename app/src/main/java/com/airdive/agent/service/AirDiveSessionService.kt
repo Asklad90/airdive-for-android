@@ -35,6 +35,7 @@ import com.airdive.agent.core.SafetyGuard
 import com.airdive.agent.core.SessionBus
 import com.airdive.agent.core.SessionState
 import com.airdive.agent.core.VisualScreenDiff
+import com.airdive.agent.core.VisionGate
 import com.airdive.agent.core.VoiceFastPath
 import com.airdive.agent.accessibility.ActionOutcome
 import com.airdive.agent.data.MemoryLogic
@@ -48,6 +49,9 @@ import com.airdive.agent.screen.LocalOcrEngine
 import com.airdive.agent.system.SystemController
 import com.airdive.agent.turn.SmartTurnClient
 import com.airdive.agent.ui.MainActivity
+import android.graphics.Bitmap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,8 +62,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -70,7 +76,13 @@ class AirDiveSessionService : Service() {
         val ok: Boolean,
         val scrolled: Boolean = false,
         val screenChanged: Boolean = true,
-        val note: String = ""
+        val note: String = "",
+        val postFrame: String? = null,
+        val postOutline: ByteArray? = null,
+        val postSnap: ScreenElementsSnapshot? = null,
+        val postEnrichedSummary: String? = null,
+        val postOcrLoading: Boolean = false,
+        val postUiTs: Long = 0L
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -86,11 +98,23 @@ class AirDiveSessionService : Service() {
 
     private var screenLoopJob: Job? = null
     private var hudObserverJob: Job? = null
+    private var micObserverJob: Job? = null
     private var reconnectJob: Job? = null
     private var smartTurnJob: Job? = null
     private var persistentTaskJob: Job? = null
+    private val activeLiveToolJobs = ConcurrentHashMap<String, Job>()
+    private val cancelledToolIds = ConcurrentHashMap.newKeySet<String>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var screenOffRegistered = false
+
+    @Volatile
+    private var pendingNotifConfirm: CompletableDeferred<Boolean>? = null
+
+    @Volatile
+    private var lastIncompleteGoal: String? = null
+
+    @Volatile
+    private var lastIncompletePlan: List<String> = emptyList()
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -146,6 +170,18 @@ class AirDiveSessionService : Service() {
             ACTION_STOP -> {
                 stopSessionAndSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_RETRY -> {
+                startLiveSession(autoHome = false)
+                return START_STICKY
+            }
+            ACTION_CONFIRM_ALLOW -> {
+                resolveNotificationConfirmation(true)
+                return START_STICKY
+            }
+            ACTION_CONFIRM_DENY -> {
+                resolveNotificationConfirmation(false)
+                return START_STICKY
             }
             ACTION_TOGGLE_MUTE -> {
                 toggleMute()
@@ -264,17 +300,21 @@ class AirDiveSessionService : Service() {
             )
         }
         val engine = prefs.engineMode
-        val meta = "AirDive v4.8.0 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
+        val meta = "AirDive v5.0.0 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
         SessionBus.setSessionMeta(meta)
         SessionBus.log(
-            "Starting AirDive v4.8.0 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
+            "Starting AirDive v5.0.0 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
         )
 
         // Attach system-trusted Accessibility canvas (FLAG_NOT_TOUCHABLE + FLAG_KEEP_SCREEN_ON)
         AirDiveAccessibilityService.instance?.let { acc ->
             acc.showCursorEffects = prefs.showAnnotations
+            acc.onScreenConfigChanged = { w, h, dpi ->
+                screenStream?.reconfigure(w, h, dpi)
+            }
             acc.onUserTouchInterrupt = {
                 loopGuard.reset()
+                acc.bumpInstructionEpoch()
                 if (isToolExecuting.get()) {
                     userInterruptedBatch.set(true)
                     SessionBus.log("User touched screen — yielding control immediately")
@@ -299,6 +339,13 @@ class AirDiveSessionService : Service() {
             }
         } else {
             AirDiveAccessibilityService.instance?.gestureGuard = null
+        }
+
+        micObserverJob?.cancel()
+        micObserverJob = serviceScope.launch {
+            SessionBus.micLevel.collect { level ->
+                hud?.updateMicLevel(level)
+            }
         }
 
         hudObserverJob = serviceScope.launch {
@@ -356,7 +403,7 @@ class AirDiveSessionService : Service() {
                 if (level > 0.14f && !isMuted.get()) {
                     lastUserSpeechMs.set(System.currentTimeMillis())
                 }
-                SessionBus.update { it.copy(micLevel = level) }
+                SessionBus.setMicLevel(level)
             },
             playbackEnabled = prefs.spokenRepliesEnabled
         )
@@ -473,9 +520,9 @@ class AirDiveSessionService : Service() {
     }
 
     private fun showFatalError(status: String, caption: String, notif: String) {
-        reconnectJob?.cancel()
-        audioEngine?.stop()
-        screenLoopJob?.cancel()
+        // Phase 0.4: Full teardown so socket, mic, HUD, and network monitor never linger half-alive
+        cleanupSession()
+        SessionBus.setMicLevel(0f)
         SessionBus.update {
             it.copy(
                 state = SessionState.ERROR,
@@ -483,7 +530,7 @@ class AirDiveSessionService : Service() {
                 agentCaption = caption
             )
         }
-        updateNotification(notif)
+        updateErrorNotification(notif)
     }
 
     private fun liveClientIsEverReady(): Boolean = reconnectAttempts.get() == 0
@@ -597,52 +644,102 @@ class AirDiveSessionService : Service() {
         }
     }
 
-    private suspend fun captureLiveFrame(
+    private data class CapturedFramePack(
+        val jpegBase64: String?,
+        val visualOutline: ByteArray?,
+        val bitmapCopy: Bitmap? = null
+    ) {
+        fun recycleBitmap() {
+            bitmapCopy?.let { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    private suspend fun captureLiveFramePack(
         acc: AirDiveAccessibilityService?,
         waitIfThrottled: Boolean,
-        retryIfBlank: Boolean = true
-    ): Pair<String?, ByteArray?> {
-        suspend fun grabOnce(): Pair<String?, ByteArray?> {
+        retryIfBlank: Boolean = true,
+        encodeJpeg: Boolean = true,
+        keepBitmap: Boolean = false
+    ): CapturedFramePack {
+        val sensitiveRects = acc?.latestSnapshot()?.stateContext?.sensitiveRects.orEmpty()
+        val (sw, sh) = acc?.getScreenSize() ?: (0 to 0)
+
+        suspend fun grabOnce(): CapturedFramePack {
             val stream = screenStream
             if (stream != null && stream.isActive()) {
-                val live = stream.grabLatestFrame()
+                val live = stream.grabLatestFrame(
+                    encodeJpeg = encodeJpeg,
+                    keepBitmap = keepBitmap,
+                    sensitiveRects = sensitiveRects,
+                    screenWidth = sw,
+                    screenHeight = sh
+                )
                 if (live != null) {
-                    return live.jpegBase64 to live.visualOutline
+                    return CapturedFramePack(live.jpegBase64, live.visualOutline, live.bitmapCopy)
                 }
             }
-            val b64 = acc?.captureScreenJpegBase64(waitIfThrottled = waitIfThrottled, drawMarks = false)
-            return b64 to acc?.getLatestVisualOutline()
+            val cap = acc?.captureScreenFrame(
+                waitIfThrottled = waitIfThrottled,
+                drawMarks = false,
+                encodeJpeg = encodeJpeg,
+                keepBitmap = keepBitmap,
+                sensitiveRects = sensitiveRects
+            )
+            return CapturedFramePack(
+                jpegBase64 = cap?.jpegBase64,
+                visualOutline = cap?.visualOutline ?: acc?.getLatestVisualOutline(),
+                bitmapCopy = cap?.bitmapCopy
+            )
         }
 
         var result = grabOnce()
-        if (retryIfBlank && VisualScreenDiff.isUniformOrBlankFrame(result.second)) {
+        if (retryIfBlank && VisualScreenDiff.isUniformOrBlankFrame(result.visualOutline)) {
             SessionBus.trace("Blank/transition frame detected — waiting briefly for screen render")
             val retryDelays = longArrayOf(250L, 350L)
             for (waitMs in retryDelays) {
                 if (userRequestedStop.get() || isPaused.get()) break
                 delay(waitMs)
+                result.recycleBitmap()
                 result = grabOnce()
-                if (!VisualScreenDiff.isUniformOrBlankFrame(result.second)) break
+                if (!VisualScreenDiff.isUniformOrBlankFrame(result.visualOutline)) break
             }
         }
         return result
     }
 
+    private suspend fun captureLiveFrame(
+        acc: AirDiveAccessibilityService?,
+        waitIfThrottled: Boolean,
+        retryIfBlank: Boolean = true
+    ): Pair<String?, ByteArray?> {
+        val pack = captureLiveFramePack(
+            acc = acc,
+            waitIfThrottled = waitIfThrottled,
+            retryIfBlank = retryIfBlank,
+            encodeJpeg = true,
+            keepBitmap = false
+        )
+        return pack.jpegBase64 to pack.visualOutline
+    }
+
     /**
-     * When the active screen is a game, WebGL, or custom canvas with sparse Accessibility nodes
-     * (<= 4 interactive elements), runs bundled on-device ML Kit OCR (~40-80ms, 0 API calls) to:
-     * 1. Inject exact [ocr] text + (x, y) centers into screen_elements.
-     * 2. Detect painted canvas loading banners (e.g. "Loading 42%", "Connecting...").
+     * Phase 2.3: Runs bundled on-device ML Kit OCR directly on the in-memory [bitmap] (zero JPEG
+     * encode/decode round-trip!) whenever the Accessibility tree is sparse (<= 4 interactive nodes).
      */
     private suspend fun enrichSparseScreenWithOcr(
         snap: ScreenElementsSnapshot,
-        screenshotBase64: String?
+        screenshotBase64: String?,
+        bitmap: Bitmap? = null
     ): Pair<String, LoadingDetector.LoadingSignal> {
         val interactiveCount = snap.elements.count { it.interactive }
-        if (interactiveCount > 4 || screenshotBase64.isNullOrBlank()) {
+        if (interactiveCount > 4 || (bitmap == null && screenshotBase64.isNullOrBlank())) {
             return snap.summaryText to LoadingDetector.LoadingSignal(false)
         }
-        val ocrItems = ocrEngine.recognizeFromJpegBase64(screenshotBase64)
+        val ocrItems = if (bitmap != null && !bitmap.isRecycled) {
+            ocrEngine.recognizeFromBitmap(bitmap)
+        } else {
+            ocrEngine.recognizeFromJpegBase64(screenshotBase64)
+        }
         if (ocrItems.isEmpty()) {
             return snap.summaryText to LoadingDetector.LoadingSignal(false)
         }
@@ -672,9 +769,9 @@ class AirDiveSessionService : Service() {
     }
 
     /**
-     * Live screen streaming loop:
-     * - When MediaProjection is active, streams fresh live frames (~1.25 FPS) whenever the display
-     *   compositor updates, with zero 1.03s Android takeScreenshot() rate limit.
+     * Phase 1.2: Continuous live screen streaming decoupled from thinking/acting pauses!
+     * - Keeps MediaProjection live even while thinking/acting (sending on genuine screen updates
+     *   within provider rate limit ~900ms, with sensitive password/PIN regions masked).
      * - Falls back cleanly to change-gated Accessibility capture if MediaProjection wasn't granted.
      */
     private fun startSmartScreenLoop() {
@@ -683,26 +780,24 @@ class AirDiveSessionService : Service() {
             delay(250L)
             while (isActive) {
                 val now = System.currentTimeMillis()
-                val thinkingActive = isModelThinking.get() && (now - thinkingStartedMs.get() < 12_000L)
                 val liveStreamOn = screenStream?.isActive() == true
-                // Only pause during speech when using Accessibility takeScreenshot() (1.03s cooldown);
-                // MediaProjection has zero cooldown so live streaming stays continuous!
                 val userSpeakingRecently = !liveStreamOn && (now - lastUserSpeechMs.get()) < 2500L
-                if (!isPaused.get() && !isSmartTurnActive.get() && !isToolExecuting.get() && !thinkingActive && !userSpeakingRecently && liveClient?.isSessionReady() == true) {
+                val blockFallbackDuringBusy = !liveStreamOn && (isToolExecuting.get() || isModelThinking.get())
+                if (!isPaused.get() && !isSmartTurnActive.get() && !blockFallbackDuringBusy && !userSpeakingRecently && liveClient?.isSessionReady() == true) {
                     val acc = AirDiveAccessibilityService.instance
                     val sinceLastFrame = now - lastFrameSentMs.get()
                     val streamUpdated = liveStreamOn && (screenStream?.getLastFrameTimestampMs() ?: 0L) > lastFrameSentMs.get()
                     val uiChangedRecently = (acc?.getLastUiChangeTimestamp() ?: 0L) > lastFrameSentMs.get()
                     val shouldCapture = when {
                         lastFrameSentMs.get() == 0L -> true
-                        liveStreamOn && (streamUpdated || uiChangedRecently) && sinceLastFrame >= 800L -> true
-                        liveStreamOn && sinceLastFrame >= 12_000L -> true
+                        liveStreamOn && (streamUpdated || uiChangedRecently) && sinceLastFrame >= 900L -> true
+                        liveStreamOn && !isToolExecuting.get() && sinceLastFrame >= 12_000L -> true
                         !liveStreamOn && uiChangedRecently && sinceLastFrame >= 1300L -> true
                         !liveStreamOn && sinceLastFrame >= 15_000L -> true
                         else -> false
                     }
                     if (shouldCapture) {
-                        val (b64, _) = captureLiveFrame(acc, waitIfThrottled = false)
+                        val (b64, _) = captureLiveFrame(acc, waitIfThrottled = false, retryIfBlank = false)
                         if (b64 != null && liveClient?.sendVideoFrame(b64) == true) {
                             lastFrameSentMs.set(System.currentTimeMillis())
                         }
@@ -822,7 +917,8 @@ class AirDiveSessionService : Service() {
             is GeminiLiveProtocol.ServerEvent.ToolCalls -> {
                 isModelThinking.set(false)
                 preOpenedAppKey = null
-                serviceScope.launch {
+                val batchEpoch = AirDiveAccessibilityService.instance?.instructionEpoch?.get() ?: 0L
+                val batchJob = serviceScope.launch {
                     toolMutex.withLock {
                         isToolExecuting.set(true)
                         userInterruptedBatch.set(false)
@@ -831,6 +927,12 @@ class AirDiveSessionService : Service() {
                             var batchScrolled = false
                             val batchStartPkg = AirDiveAccessibilityService.instance?.getForegroundPackageName().orEmpty()
                             for (call in event.calls) {
+                                if (cancelledToolIds.remove(call.id) ||
+                                    AirDiveAccessibilityService.instance?.instructionEpoch?.get() != batchEpoch
+                                ) {
+                                    SessionBus.log("Aborted cancelled/stale tool ${call.name} (${call.id})")
+                                    continue
+                                }
                                 if (userInterruptedBatch.get()) {
                                     liveClient?.sendToolResponse(
                                         call.id,
@@ -868,30 +970,62 @@ class AirDiveSessionService : Service() {
                                 val outcome = executeToolCall(
                                     call,
                                     bypassLoopGuard = liveContinuous,
-                                    fastSettle = liveContinuous
+                                    fastSettle = liveContinuous,
+                                    expectedEpoch = batchEpoch
                                 )
                                 if (!outcome.ok) batchFailed = true
                                 if (outcome.scrolled) batchScrolled = true
                             }
                         } finally {
+                            event.calls.forEach { activeLiveToolJobs.remove(it.id) }
                             isToolExecuting.set(false)
                         }
                     }
                 }
+                event.calls.forEach { activeLiveToolJobs[it.id] = batchJob }
             }
 
             is GeminiLiveProtocol.ServerEvent.ToolCallCancellation -> {
-                SessionBus.log("Cancelled tools: ${event.ids.joinToString()}")
+                // Phase 0.1: Actually cancel running tool jobs and bump instructionEpoch!
+                AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
+                for (id in event.ids) {
+                    cancelledToolIds.add(id)
+                    activeLiveToolJobs.remove(id)?.cancel()
+                }
+                SessionBus.log("Cancelled tools (epoch bumped): ${event.ids.joinToString()}")
             }
 
             GeminiLiveProtocol.ServerEvent.SetupComplete -> Unit
         }
     }
 
+    private suspend fun requestUserConfirmationSafe(reason: String): Boolean {
+        hud?.let { return it.requestUserConfirmation(reason) }
+        // Phase 0.3: Orb-less / minimalHudNoOrb fallback via actionable Allow/Deny notification
+        val deferred = CompletableDeferred<Boolean>()
+        pendingNotifConfirm?.complete(false)
+        pendingNotifConfirm = deferred
+        showConfirmationNotification(reason)
+        return try {
+            withTimeoutOrNull(25_000L) { deferred.await() } ?: false
+        } finally {
+            if (pendingNotifConfirm === deferred) pendingNotifConfirm = null
+            cancelConfirmationNotification()
+        }
+    }
+
+    private fun resolveNotificationConfirmation(allowed: Boolean) {
+        val d = pendingNotifConfirm
+        pendingNotifConfirm = null
+        cancelConfirmationNotification()
+        d?.complete(allowed)
+    }
+
     private suspend fun executeToolCall(
         call: GeminiLiveProtocol.FunctionCall,
         bypassLoopGuard: Boolean = false,
-        fastSettle: Boolean = false
+        fastSettle: Boolean = false,
+        expectedEpoch: Long? = null
     ): ToolExecOutcome {
         if (isPaused.get()) {
             liveClient?.sendToolResponse(
@@ -910,14 +1044,34 @@ class AirDiveSessionService : Service() {
             return ToolExecOutcome(ok = false)
         }
 
+        val epochToArm = expectedEpoch ?: acc.instructionEpoch.get()
+        if (acc.instructionEpoch.get() != epochToArm) {
+            SessionBus.log("Aborted stale ${call.name} before execution (epoch changed)")
+            return ToolExecOutcome(ok = false, note = "aborted_epoch")
+        }
+        acc.armInstructionEpoch(epochToArm)
+        return try {
+            executeToolCallArmed(acc, call, bypassLoopGuard, fastSettle)
+        } finally {
+            acc.clearArmedInstructionEpoch()
+        }
+    }
+
+    private suspend fun executeToolCallArmed(
+        acc: AirDiveAccessibilityService,
+        call: GeminiLiveProtocol.FunctionCall,
+        bypassLoopGuard: Boolean,
+        fastSettle: Boolean
+    ): ToolExecOutcome {
         val nonInputTools = setOf(
             "show_message", "clear_message", "end_session", "wait",
             "get_screen_elements", "system_control",
-            "watch_screen", "repeat_action", "stop_task"
+            "watch_screen", "repeat_action", "stop_task", "look"
         )
         if (call.name !in nonInputTools) {
             val blockedReason = acc.checkInputAllowed()
             if (blockedReason != null) {
+                acc.clearArmedInstructionEpoch()
                 SessionBus.log("Blocked ${call.name}: $blockedReason")
                 liveClient?.sendToolResponse(
                     call.id,
@@ -932,7 +1086,7 @@ class AirDiveSessionService : Service() {
             "open_app" -> "Opening ${call.args.optString("app_name")}"
             "open_url" -> "Opening link"
             "tap_text" -> "Tapping ${call.args.optString("text")}"
-            "tap_and_type" -> "Searching \"${call.args.optString("text").take(18)}\""
+            "tap_and_type" -> "Searching..."
             "scroll" -> "Scrolling ${call.args.optString("direction")}"
             "swipe" -> "Swiping"
             "long_press" -> call.args.optString("label").ifBlank { "Holding" }
@@ -943,6 +1097,7 @@ class AirDiveSessionService : Service() {
             "watch_screen" -> "Monitoring screen"
             "repeat_action" -> call.args.optString("description").ifBlank { "Repeating action" }
             "stop_task" -> "Stopping task"
+            "look" -> "Looking at screen"
             "system_control" -> call.args.optString("action").replace('_', ' ').replaceFirstChar { it.uppercase() }
             "show_message" -> "Replying"
             "clear_message" -> "Cleared"
@@ -951,26 +1106,54 @@ class AirDiveSessionService : Service() {
         }
 
         SessionBus.update { it.copy(state = SessionState.ACTING, statusText = friendlyAction.take(28)) }
-        SessionBus.log("Action -> ${call.name}(${call.args})")
+        // Phase 2.5: Redact typed text/secret args from persistent Activity logs
+        SessionBus.log("Action -> ${call.name}(${VisionGate.redactToolArgs(call.name, call.args)})")
 
         val labelArg = call.args.optString("label")
             .ifBlank { call.args.optString("text") }
             .ifBlank { call.args.optString("target_label") }
         val textArg = call.args.optString("text")
-        val resolvedElementLabel = if (call.name == "tap_element") {
-            acc.findElementById(call.args.optInt("element_id", -1))?.label
-        } else null
+        // Phase 0.3: Resolve the REAL underlying UI element label under (x,y), element_id, or enter-to-send
+        val resolvedElementLabel = when (call.name) {
+            "tap_element" -> acc.findElementById(call.args.optInt("element_id", -1))?.label
+            "tap", "double_tap", "long_press" -> {
+                if (call.args.has("x") && call.args.has("y")) {
+                    acc.findElementAtNormalized(
+                        call.args.optDouble("x", 500.0).toFloat(),
+                        call.args.optDouble("y", 500.0).toFloat()
+                    )?.label
+                } else null
+            }
+            "press_key" -> {
+                val k = call.args.optString("key").lowercase().trim()
+                if (k in setOf("enter", "return", "send")) acc.findVisibleHighRiskActionLabel() else null
+            }
+            else -> null
+        }
 
         if (!prefs.allowAllCommands && prefs.requireSafetyConfirm) {
-            val risk = SafetyGuard.evaluate(
-                toolName = call.name,
-                label = labelArg.ifBlank { resolvedElementLabel },
-                extraText = textArg
-            )
+            val combinedLabel = listOfNotNull(labelArg.ifBlank { null }, resolvedElementLabel?.ifBlank { null })
+                .distinct()
+                .joinToString(" / ")
+            val risk = if (call.name == "watch_screen") {
+                val arr = call.args.optJSONArray("targets")
+                val tList = buildList {
+                    if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
+                    else add(call.args.optString("target").ifBlank { call.args.optString("text") })
+                }
+                SafetyGuard.evaluateTargets(tList)
+            } else {
+                SafetyGuard.evaluate(
+                    toolName = call.name,
+                    label = combinedLabel.ifBlank { null },
+                    extraText = textArg
+                )
+            }
             if (risk.requiresConfirmation) {
                 SessionBus.log("Safety gate: ${risk.reason}")
-                val allowed = hud?.requestUserConfirmation(risk.reason) ?: false
+                val allowed = requestUserConfirmationSafe(risk.reason)
                 if (!allowed) {
+                    acc.clearArmedInstructionEpoch()
                     SessionBus.log("User cancelled: ${call.name}")
                     liveClient?.sendToolResponse(
                         call.id,
@@ -1364,18 +1547,25 @@ class AirDiveSessionService : Service() {
                     needsPostState = false
                 }
 
+                "look" -> {
+                    val reason = call.args.optString("reason").ifBlank { "inspect screen" }
+                    response.put("ok", true).put("status", "looking").put("reason", reason)
+                    needsPostState = true
+                    settleMaxMs = 0L
+                }
+
                 "wait" -> {
                     val secs = call.args.optDouble("seconds", 2.5).coerceIn(0.4, 10.0)
                     val targetMs = (secs * 1000).toLong()
-                    val startedLoading = acc.inspectScreenElements().stateContext.isLoading
+                    val startedLoading = acc.quickLoadingProbe().isLoading
                     SessionBus.update { it.copy(statusText = if (startedLoading) "Loading..." else "Waiting...") }
                     val waitStart = System.currentTimeMillis()
                     while (System.currentTimeMillis() - waitStart < targetMs) {
                         if (userRequestedStop.get() || isPaused.get() || userInterruptedBatch.get()) break
                         delay(250L)
-                        // If we were waiting for a progress bar/spinner and it clearly finished, wake up cleanly!
+                        // Phase 1.3/1.4: Wake up immediately via cheap depth-limited probe once spinner finishes
                         if (startedLoading && System.currentTimeMillis() - waitStart >= 900L &&
-                            !acc.inspectScreenElements().stateContext.isLoading
+                            !acc.quickLoadingProbe().isLoading
                         ) {
                             delay(220L)
                             break
@@ -1390,17 +1580,25 @@ class AirDiveSessionService : Service() {
                     needsPostState = false
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             response.put("ok", false).put("error", e.message ?: "Action failed")
         }
+
+        var postFrame: String? = null
+        var postOutline: ByteArray? = null
+        var postSnap: ScreenElementsSnapshot? = null
+        var postEnrichedSummary: String? = null
+        var postOcrLoading = false
+        var postUiTs = 0L
 
         if (needsPostState) {
             if (settleMaxMs > 0L) {
                 acc.awaitUiSettled(maxMs = settleMaxMs)
             }
-            // If the action triggered a webpage/app load (ProgressBar, browser "Stop loading", spinner),
-            // wait patiently with 0 API calls so the AI receives the LOADED screen instead of a spinner!
-            if (call.name != "wait" && acc.inspectScreenElements().stateContext.isLoading) {
+            // Phase 1.3/1.4: Use depth-limited quickLoadingProbe before waiting patiently on spinners/loads
+            if (call.name != "wait" && acc.quickLoadingProbe().isLoading) {
                 acc.awaitLoadingComplete(
                     maxWaitMs = 8000L,
                     onStillLoading = { reason ->
@@ -1410,10 +1608,29 @@ class AirDiveSessionService : Service() {
                     isCancelled = { userRequestedStop.get() || isPaused.get() || userInterruptedBatch.get() }
                 )
             }
-            // Grab fresh clean 540px frame (~15ms via live MediaProjection stream, or fallback takeScreenshot)
-            val (freshFrame, afterVisualOutline) = captureLiveFrame(acc, waitIfThrottled = !fastSettle)
-            val snap = acc.inspectScreenElements()
-            val (enrichedSummary, ocrLoading) = enrichSparseScreenWithOcr(snap, freshFrame)
+            // Phase 1.6 & 2.3: Capture once with bitmap passthrough (zero JPEG decode for OCR) and carry forward!
+            val snap = acc.inspectScreenElements(forceRefresh = true)
+            val sparseForOcr = snap.elements.count { it.interactive } <= 4
+            val pack = captureLiveFramePack(
+                acc = acc,
+                waitIfThrottled = !fastSettle,
+                encodeJpeg = true,
+                keepBitmap = sparseForOcr
+            )
+            val freshFrame = pack.jpegBase64
+            val afterVisualOutline = pack.visualOutline
+            val (enrichedSummary, ocrLoading) = try {
+                enrichSparseScreenWithOcr(snap, freshFrame, pack.bitmapCopy)
+            } finally {
+                pack.recycleBitmap()
+            }
+            postFrame = freshFrame
+            postOutline = afterVisualOutline
+            postSnap = snap
+            postEnrichedSummary = enrichedSummary
+            postOcrLoading = ocrLoading.isLoading
+            postUiTs = acc.getLastUiChangeTimestamp()
+
             val effectiveLoading = snap.stateContext.isLoading || ocrLoading.isLoading
             val effectiveLoadingReason = if (snap.stateContext.isLoading) snap.stateContext.loadingReason else ocrLoading.reason
             val treeChanged = snap.signature != beforeSig
@@ -1422,7 +1639,7 @@ class AirDiveSessionService : Service() {
             if (!treeChanged && visualChanged) {
                 SessionBus.trace("Visual pixel-diff detected screen update inside canvas/WebView")
             }
-            if (!bypassLoopGuard && call.name != "wait") {
+            if (!bypassLoopGuard && call.name != "wait" && call.name != "look") {
                 loopGuard.recordAfterAction(attempt, changed)
             }
 
@@ -1483,7 +1700,13 @@ class AirDiveSessionService : Service() {
             ok = okResult,
             scrolled = okResult && (call.name == "scroll" || call.name == "swipe"),
             screenChanged = if (needsPostState) response.optBoolean("screen_changed", true) else true,
-            note = diagWarn.take(140)
+            note = diagWarn.take(140),
+            postFrame = postFrame,
+            postOutline = postOutline,
+            postSnap = postSnap,
+            postEnrichedSummary = postEnrichedSummary,
+            postOcrLoading = postOcrLoading,
+            postUiTs = postUiTs
         )
     }
 
@@ -1536,7 +1759,7 @@ class AirDiveSessionService : Service() {
                 }
             },
             onLevel = { lvl ->
-                SessionBus.update { it.copy(micLevel = lvl) }
+                SessionBus.setMicLevel(lvl)
             }
         ).also { vtc ->
             vtc.setMuted(isMuted.get() || isPaused.get())
@@ -1553,6 +1776,8 @@ class AirDiveSessionService : Service() {
         lastUserTranscript = command
         preOpenedAppKey = null
         loopGuard.reset()
+        // Phase 0.1: Bump instructionEpoch so any in-flight gesture from a prior command aborts immediately
+        AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
 
         SessionBus.log(if (fromVoice) "Voice (SmartTurn) -> $command" else "Text (SmartTurn) -> $command")
         SessionBus.update { it.copy(userCaption = command) }
@@ -1565,7 +1790,24 @@ class AirDiveSessionService : Service() {
             return
         }
 
-        val continuousGoal = PersistentTaskRules.isContinuousOrGameGoal(command)
+        // Phase 0.5: Resume an incomplete task that paused at the step cap when user says "continue"
+        val lowerCmd = command.trim().lowercase()
+        val isResumeCmd = lowerCmd in setOf("continue", "keep going", "resume", "resume task", "carry on", "go on")
+        val savedGoal = lastIncompleteGoal
+        val savedPlan = lastIncompletePlan
+        val effectiveGoal = if (isResumeCmd && !savedGoal.isNullOrBlank()) {
+            SessionBus.log("Resuming paused task -> $savedGoal")
+            lastIncompleteGoal = null
+            lastIncompletePlan = emptyList()
+            savedGoal
+        } else {
+            lastIncompleteGoal = null
+            lastIncompletePlan = emptyList()
+            command
+        }
+        val resumePlan = if (isResumeCmd && !savedGoal.isNullOrBlank()) savedPlan else emptyList()
+
+        val continuousGoal = PersistentTaskRules.isContinuousOrGameGoal(effectiveGoal)
         smartTurnJob?.cancel()
         smartTurnJob = serviceScope.launch {
             // Keep mic listening during continuous/game loops so the user can say "stop" anytime
@@ -1573,23 +1815,25 @@ class AirDiveSessionService : Service() {
                 voiceTurnCapture?.setBusy(true)
             }
             try {
-                // 1. Try 0-API-call LocalFastPath (including quick screen monitors & repeat loops)
-                if (tryLocalFastPath(command)) {
-                    return@launch
-                }
-                // 2. Speculative app pre-open if multi-step ("Open GitHub and search...", "Open Subway Surfers and play")
-                val preApp = VoiceFastPath.detectPreOpenApp(command, isFinal = false)
-                if (preApp != null) {
-                    AirDiveAccessibilityService.instance?.let { acc ->
-                        val (ok, detail) = acc.openAppByName(preApp)
-                        if (ok && !detail.contains("already open", ignoreCase = true)) {
-                            SessionBus.log("Fast-path pre-opened $preApp ($detail)")
-                            acc.awaitUiSettled(minMs = 150L, quietMs = 180L, maxMs = 550L)
+                if (resumePlan.isEmpty()) {
+                    // 1. Try 0-API-call LocalFastPath (including quick screen monitors & repeat loops)
+                    if (tryLocalFastPath(effectiveGoal)) {
+                        return@launch
+                    }
+                    // 2. Speculative app pre-open if multi-step ("Open GitHub and search...", "Open Subway Surfers and play")
+                    val preApp = VoiceFastPath.detectPreOpenApp(effectiveGoal, isFinal = false)
+                    if (preApp != null) {
+                        AirDiveAccessibilityService.instance?.let { acc ->
+                            val (ok, detail) = acc.openAppByName(preApp)
+                            if (ok && !detail.contains("already open", ignoreCase = true)) {
+                                SessionBus.log("Fast-path pre-opened $preApp ($detail)")
+                                acc.awaitUiSettled(minMs = 150L, quietMs = 180L, maxMs = 550L)
+                            }
                         }
                     }
                 }
                 // 3. Run Smart Turn REST vision loop (continuous up to 250 steps for games/persistent goals)
-                runSmartTurnGoal(command)
+                runSmartTurnGoal(effectiveGoal, initialPlan = resumePlan)
             } finally {
                 if (!userRequestedStop.get() && isSmartTurnActive.get()) {
                     voiceTurnCapture?.setBusy(false)
@@ -1640,6 +1884,13 @@ class AirDiveSessionService : Service() {
                     var clicked = false
                     if (match != null) {
                         hitLabel = match.label
+                        val blockedBySafety = !prefs.allowAllCommands && prefs.requireSafetyConfirm &&
+                            SafetyGuard.evaluate("watch_screen", hitLabel).requiresConfirmation
+                        if (blockedBySafety) {
+                            SessionBus.log("Monitor skipped high-risk target '$hitLabel' (SafetyGuard)")
+                            delay(spec.cooldownMs.coerceIn(250L, 5000L))
+                            continue
+                        }
                         clicked = toolMutex.withLock {
                             isToolExecuting.set(true)
                             try {
@@ -1649,12 +1900,29 @@ class AirDiveSessionService : Service() {
                             }
                         }
                     } else if (scanTick % 3 == 0 && acc.latestSnapshot().elements.count { it.interactive } <= 4) {
-                        // Sparse canvas/game fallback: run on-device ML Kit OCR to spot painted buttons ("OK", "Claim", "Skip")
-                        val frame = captureLiveFrame(acc, waitIfThrottled = false, retryIfBlank = false).first
-                        val ocrItems = ocrEngine.recognizeFromJpegBase64(frame)
+                        // Phase 2.3: Bitmap-direct on-device ML Kit OCR (zero JPEG encode/decode)
+                        val pack = captureLiveFramePack(
+                            acc = acc,
+                            waitIfThrottled = false,
+                            retryIfBlank = false,
+                            encodeJpeg = false,
+                            keepBitmap = true
+                        )
+                        val ocrItems = try {
+                            ocrEngine.recognizeFromBitmap(pack.bitmapCopy)
+                        } finally {
+                            pack.recycleBitmap()
+                        }
                         val ocrHit = OcrScreenMerger.findMatchingTarget(ocrItems, spec.targets)
                         if (ocrHit != null) {
                             hitLabel = "${ocrHit.text} (OCR)"
+                            val blockedBySafety = !prefs.allowAllCommands && prefs.requireSafetyConfirm &&
+                                SafetyGuard.evaluate("watch_screen", ocrHit.text).requiresConfirmation
+                            if (blockedBySafety) {
+                                SessionBus.log("Monitor skipped high-risk OCR target '${ocrHit.text}' (SafetyGuard)")
+                                delay(spec.cooldownMs.coerceIn(250L, 5000L))
+                                continue
+                            }
                             clicked = toolMutex.withLock {
                                 isToolExecuting.set(true)
                                 try {
@@ -1799,6 +2067,8 @@ class AirDiveSessionService : Service() {
     }
 
     private fun stopPersistentTask(reason: String): Boolean {
+        // Phase 0.1: Always bump instructionEpoch immediately so any in-flight gesture aborts
+        AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
         val hadBg = persistentTaskJob?.isActive == true
         val hadContinuous = isContinuousSmartTurn.get()
         if (!hadBg && !hadContinuous) return false
@@ -1897,7 +2167,7 @@ class AirDiveSessionService : Service() {
         }
     }
 
-    private suspend fun runSmartTurnGoal(userGoal: String) {
+    private suspend fun runSmartTurnGoal(userGoal: String, initialPlan: List<String> = emptyList()) {
         val acc = AirDiveAccessibilityService.instance
         if (acc == null) {
             SessionBus.log("Smart Turn aborted: Accessibility disabled")
@@ -1914,9 +2184,13 @@ class AirDiveSessionService : Service() {
 
         val historyRecords = mutableListOf<SmartTurnClient.TurnRecord>()
         val goalStartMs = System.currentTimeMillis()
-        var activePlan: List<String> = emptyList()
+        var activePlan: List<String> = initialPlan.take(5)
         var prevTreeSig: Int? = null
         var prevVisualOutline: ByteArray? = null
+        var carriedOutcome: ToolExecOutcome? = null
+        var lastStepFailedOrUnchanged = false
+        var forceLookNextStep = false
+        var finishedCleanly = false
         userInterruptedBatch.set(false)
 
         try {
@@ -1924,10 +2198,11 @@ class AirDiveSessionService : Service() {
                 if (!serviceScope.isActive || userRequestedStop.get() || isPaused.get() || userInterruptedBatch.get()) {
                     break
                 }
+                val stepEpoch = acc.instructionEpoch.get()
 
-                // Human patience: if the browser, app, or game reports an active loading state,
-                // wait locally (0 API calls!) before asking the model what to tap next.
-                if (acc.inspectScreenElements().stateContext.isLoading) {
+                // Phase 1.3/1.4: Depth-limited quickLoadingProbe before waiting patiently (0 API calls)
+                if (acc.quickLoadingProbe().isLoading) {
+                    carriedOutcome = null
                     acc.awaitLoadingComplete(
                         maxWaitMs = 7000L,
                         onStillLoading = { reason ->
@@ -1950,9 +2225,73 @@ class AirDiveSessionService : Service() {
                     )
                 }
                 val clockLabel = SmartTurnClient.formatSessionClock(System.currentTimeMillis() - goalStartMs)
-                var (screenshot, visualOutline) = captureLiveFrame(acc, waitIfThrottled = !continuousMode)
-                var snap = acc.inspectScreenElements()
-                var (enrichedSummary, ocrLoading) = enrichSparseScreenWithOcr(snap, screenshot)
+
+                // Phase 1.6 (Carry-Forward) + Phase 2.1 (VisionGate tree-only on rich trees)
+                val reusable = carriedOutcome
+                val canReuse = reusable != null &&
+                    reusable.postSnap != null &&
+                    acc.getLastUiChangeTimestamp() == reusable.postUiTs &&
+                    !forceLookNextStep
+                carriedOutcome = null
+
+                var snap: ScreenElementsSnapshot
+                var screenshot: String?
+                var visualOutline: ByteArray?
+                var enrichedSummary: String
+                var ocrLoading: LoadingDetector.LoadingSignal
+
+                if (canReuse && reusable?.postSnap != null) {
+                    snap = reusable.postSnap
+                    val interactiveCount = snap.elements.count { it.interactive }
+                    val needImage = VisionGate.shouldAttachScreenshot(
+                        stepIndex = step,
+                        interactiveCount = interactiveCount,
+                        continuousMode = continuousMode,
+                        lastStepFailedOrUnchanged = lastStepFailedOrUnchanged,
+                        forceLook = forceLookNextStep,
+                        hasOverlayOrDialog = snap.stateContext.isDialogOrOverlay
+                    )
+                    screenshot = if (needImage) reusable.postFrame else null
+                    visualOutline = reusable.postOutline
+                    enrichedSummary = reusable.postEnrichedSummary ?: snap.summaryText
+                    ocrLoading = LoadingDetector.LoadingSignal(reusable.postOcrLoading, if (reusable.postOcrLoading) "OCR loading" else "")
+                } else {
+                    snap = acc.inspectScreenElements()
+                    val interactiveCount = snap.elements.count { it.interactive }
+                    val sparseForOcr = interactiveCount <= 4
+                    val needImage = VisionGate.shouldAttachScreenshot(
+                        stepIndex = step,
+                        interactiveCount = interactiveCount,
+                        continuousMode = continuousMode,
+                        lastStepFailedOrUnchanged = lastStepFailedOrUnchanged,
+                        forceLook = forceLookNextStep,
+                        hasOverlayOrDialog = snap.stateContext.isDialogOrOverlay
+                    )
+                    if (needImage || sparseForOcr) {
+                        val pack = captureLiveFramePack(
+                            acc = acc,
+                            waitIfThrottled = !continuousMode,
+                            encodeJpeg = needImage,
+                            keepBitmap = sparseForOcr
+                        )
+                        screenshot = if (needImage) pack.jpegBase64 else null
+                        visualOutline = pack.visualOutline
+                        val ocrPair = try {
+                            enrichSparseScreenWithOcr(snap, pack.jpegBase64, pack.bitmapCopy)
+                        } finally {
+                            pack.recycleBitmap()
+                        }
+                        enrichedSummary = ocrPair.first
+                        ocrLoading = ocrPair.second
+                    } else {
+                        // Phase 2.1: Rich tree — skip screenshot capture/upload completely!
+                        screenshot = null
+                        visualOutline = latestVisualOutline(acc)
+                        enrichedSummary = snap.summaryText
+                        ocrLoading = LoadingDetector.LoadingSignal(false)
+                    }
+                }
+                forceLookNextStep = false
 
                 // If on-device OCR reads "Loading 45%" / "Connecting..." / "Downloading assets..." off a game canvas,
                 // wait patiently locally (0 API calls!) up to 3 cycles before asking the AI to act!
@@ -1965,11 +2304,20 @@ class AirDiveSessionService : Service() {
                     SessionBus.update { it.copy(state = SessionState.THINKING, statusText = "Loading...") }
                     delay(2200L)
                     if (!serviceScope.isActive || userRequestedStop.get() || isPaused.get() || userInterruptedBatch.get()) break
-                    val reCap = captureLiveFrame(acc, waitIfThrottled = false)
-                    screenshot = reCap.first
-                    visualOutline = reCap.second
-                    snap = acc.inspectScreenElements()
-                    val reOcr = enrichSparseScreenWithOcr(snap, screenshot)
+                    snap = acc.inspectScreenElements(forceRefresh = true)
+                    val rePack = captureLiveFramePack(
+                        acc = acc,
+                        waitIfThrottled = false,
+                        encodeJpeg = true,
+                        keepBitmap = snap.elements.count { it.interactive } <= 4
+                    )
+                    screenshot = rePack.jpegBase64
+                    visualOutline = rePack.visualOutline
+                    val reOcr = try {
+                        enrichSparseScreenWithOcr(snap, rePack.jpegBase64, rePack.bitmapCopy)
+                    } finally {
+                        rePack.recycleBitmap()
+                    }
                     enrichedSummary = reOcr.first
                     ocrLoading = reOcr.second
                 }
@@ -2018,6 +2366,7 @@ class AirDiveSessionService : Service() {
                             }
                         )
                     }
+                    finishedCleanly = true
                     return
                 }
 
@@ -2032,6 +2381,9 @@ class AirDiveSessionService : Service() {
 
                 val stopTool = decision.tool.lowercase()
                 if (stopTool == "done" || stopTool == "uncertain_complete" || stopTool == "stuck") {
+                    finishedCleanly = true
+                    lastIncompleteGoal = null
+                    lastIncompletePlan = emptyList()
                     val label = when (stopTool) {
                         "uncertain_complete" -> decision.message.ifBlank { "Finished (please check screen)" }
                         "stuck" -> decision.message.ifBlank { "Unable to proceed further" }
@@ -2044,7 +2396,8 @@ class AirDiveSessionService : Service() {
                     return
                 }
 
-                SessionBus.log("Smart Turn step $step [$clockLabel] (${decision.modelUsed}) -> ${decision.tool}")
+                val modeTag = if (screenshot == null) "tree-only" else "vision"
+                SessionBus.log("Smart Turn step $step [$clockLabel] (${decision.modelUsed}, $modeTag) -> ${decision.tool}")
                 val outcome = toolMutex.withLock {
                     isToolExecuting.set(true)
                     try {
@@ -2055,7 +2408,8 @@ class AirDiveSessionService : Service() {
                                 args = decision.args
                             ),
                             bypassLoopGuard = continuousMode,
-                            fastSettle = continuousMode
+                            fastSettle = continuousMode,
+                            expectedEpoch = stepEpoch
                         )
                     } finally {
                         isToolExecuting.set(false)
@@ -2064,13 +2418,21 @@ class AirDiveSessionService : Service() {
 
                 // If the model launched a zero-API-call persistent monitor or repeater, hand off cleanly!
                 if (stopTool in setOf("watch_screen", "repeat_action") && outcome.ok) {
+                    finishedCleanly = true
+                    lastIncompleteGoal = null
+                    lastIncompletePlan = emptyList()
                     SessionBus.log("Handed off continuous goal to local background runner ($stopTool)")
                     return
                 }
 
+                forceLookNextStep = (stopTool == "look")
+                carriedOutcome = if (outcome.postSnap != null) outcome else null
+                lastStepFailedOrUnchanged = (stopTool != "wait" && stopTool != "look") && (!outcome.ok || !outcome.screenChanged)
+
                 val notePart = if (outcome.note.isNotBlank()) " note=${outcome.note}" else ""
                 val critPart = if (decision.successCriterion.isNotBlank()) " goal=${decision.successCriterion.take(50)}" else ""
-                val outcomeSummary = "${decision.tool}(${decision.args}) -> ok=${outcome.ok}, screen_changed=${outcome.screenChanged}$critPart$notePart"
+                val safeArgs = VisionGate.redactToolArgs(decision.tool, decision.args)
+                val outcomeSummary = "${decision.tool}($safeArgs) -> ok=${outcome.ok}, screen_changed=${outcome.screenChanged}$critPart$notePart"
                 val headerLine = snap.summaryText.lineSequence().firstOrNull().orEmpty()
                 val modelJson = decision.rawJson.ifBlank {
                     JSONObject().put("tool", decision.tool).put("args", decision.args).toString()
@@ -2088,10 +2450,28 @@ class AirDiveSessionService : Service() {
                 while (historyRecords.size > MAX_HISTORY_WINDOW) {
                     historyRecords.removeAt(0)
                 }
-                if (stopTool != "wait" && (!outcome.ok || !outcome.screenChanged)) {
+                if (stopTool != "wait" && stopTool != "look" && (!outcome.ok || !outcome.screenChanged)) {
                     activePlan = emptyList()
                 }
             }
+
+            // Phase 0.5: Explicit end state if we hit the step cap without finishing
+            if (!finishedCleanly && !userRequestedStop.get() && !isPaused.get() && !userInterruptedBatch.get()) {
+                lastIncompleteGoal = userGoal
+                lastIncompletePlan = activePlan
+                val msg = "Paused after $maxSteps steps — say 'continue' to keep going"
+                SessionBus.log("Reached step limit ($maxSteps) for '${userGoal.take(40)}' — say 'continue' to resume")
+                acc.showMessagePill("Paused ($maxSteps steps) — say 'continue'")
+                SessionBus.update {
+                    it.copy(
+                        state = SessionState.LISTENING,
+                        statusText = "Paused ($maxSteps)",
+                        agentCaption = msg
+                    )
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
         } finally {
             if (continuousMode) {
                 isContinuousSmartTurn.set(false)
@@ -2115,6 +2495,8 @@ class AirDiveSessionService : Service() {
         val next = !isPaused.get()
         isPaused.set(next)
         if (next) {
+            // Phase 0.1: Immediately invalidate any in-flight gesture on pause
+            AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
             audioEngine?.clearPlaybackBuffer()
             audioEngine?.setMuted(true)
             voiceTurnCapture?.setMuted(true)
@@ -2144,6 +2526,7 @@ class AirDiveSessionService : Service() {
         lastUserTranscript = text
         preOpenedAppKey = null
         loopGuard.reset()
+        AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
         SessionBus.log("Text -> $text")
         SessionBus.update { it.copy(userCaption = text) }
         serviceScope.launch {
@@ -2182,6 +2565,8 @@ class AirDiveSessionService : Service() {
     }
 
     private fun cleanupSession() {
+        // Phase 0.1 & 0.4: Unified teardown used by normal stop AND showFatalError()
+        AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
         reconnectJob?.cancel()
         reconnectJob = null
         smartTurnJob?.cancel()
@@ -2194,6 +2579,16 @@ class AirDiveSessionService : Service() {
         screenLoopJob = null
         hudObserverJob?.cancel()
         hudObserverJob = null
+        micObserverJob?.cancel()
+        micObserverJob = null
+
+        activeLiveToolJobs.values.forEach { it.cancel() }
+        activeLiveToolJobs.clear()
+        cancelledToolIds.clear()
+
+        pendingNotifConfirm?.complete(false)
+        pendingNotifConfirm = null
+        cancelConfirmationNotification()
 
         unregisterNetworkMonitor()
         unregisterScreenOffReceiver()
@@ -2214,19 +2609,24 @@ class AirDiveSessionService : Service() {
         AirDiveAccessibilityService.instance?.let { acc ->
             acc.gestureGuard = null
             acc.onUserTouchInterrupt = null
+            acc.onScreenConfigChanged = null
+            acc.clearArmedInstructionEpoch()
             acc.detachAnnotationCanvas()
         }
 
         hud?.dismiss()
         hud = null
+        SessionBus.setMicLevel(0f)
     }
 
     private fun stopSessionAndSelf() {
         userRequestedStop.set(true)
         cleanupSession()
         SessionBus.update {
-            it.copy(state = SessionState.IDLE, statusText = "Ready", micLevel = 0f)
+            it.copy(state = SessionState.IDLE, statusText = "Ready")
         }
+        SessionBus.setMicLevel(0f)
+        SessionBus.flushSync()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -2241,6 +2641,15 @@ class AirDiveSessionService : Service() {
             description = getString(R.string.notification_channel_desc)
         }
         nm.createNotificationChannel(channel)
+
+        val confirmChannel = NotificationChannel(
+            CONFIRM_CHANNEL_ID,
+            "AirDive Safety Confirmations",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Allow or Deny high-risk actions when running without the floating orb"
+        }
+        nm.createNotificationChannel(confirmChannel)
     }
 
     private fun buildNotification(content: String): Notification {
@@ -2279,15 +2688,85 @@ class AirDiveSessionService : Service() {
         nm.notify(NOTIFICATION_ID, buildNotification(content))
     }
 
+    /** Phase 0.4: Error notification with one-tap Retry & Stop actions after fatal teardown. */
+    private fun updateErrorNotification(content: String) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val retryIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_RETRY },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("AirDive Session Stopped")
+            .setContentText(content)
+            .setOngoing(false)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_rotate, "Retry", retryIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss", stopIntent)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notif)
+    }
+
+    /** Phase 0.3: Actionable Allow/Deny notification for orb-less Minimal HUD mode. */
+    private fun showConfirmationNotification(reason: String) {
+        val allowIntent = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_CONFIRM_ALLOW },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val denyIntent = PendingIntent.getService(
+            this,
+            5,
+            Intent(this, AirDiveSessionService::class.java).apply { action = ACTION_CONFIRM_DENY },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CONFIRM_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("AirDive Safety Check")
+            .setContentText(reason)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .addAction(android.R.drawable.ic_menu_send, "Allow", allowIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Deny", denyIntent)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(CONFIRM_NOTIFICATION_ID, notif)
+    }
+
+    private fun cancelConfirmationNotification() {
+        try {
+            getSystemService(NotificationManager::class.java).cancel(CONFIRM_NOTIFICATION_ID)
+        } catch (_: Exception) {
+        }
+    }
+
     companion object {
         const val ACTION_START = "com.airdive.agent.ACTION_START"
         const val ACTION_STOP = "com.airdive.agent.ACTION_STOP"
         const val ACTION_TOGGLE_MUTE = "com.airdive.agent.ACTION_TOGGLE_MUTE"
+        const val ACTION_RETRY = "com.airdive.agent.ACTION_RETRY"
+        const val ACTION_CONFIRM_ALLOW = "com.airdive.agent.ACTION_CONFIRM_ALLOW"
+        const val ACTION_CONFIRM_DENY = "com.airdive.agent.ACTION_CONFIRM_DENY"
         const val EXTRA_AUTO_HOME = "extra_auto_home"
         const val EXTRA_PROJECTION_CODE = "extra_projection_code"
         const val EXTRA_PROJECTION_DATA = "extra_projection_data"
         private const val CHANNEL_ID = "airdive_live_channel"
+        private const val CONFIRM_CHANNEL_ID = "airdive_confirm_channel"
         private const val NOTIFICATION_ID = 4041
+        private const val CONFIRM_NOTIFICATION_ID = 4042
         private const val MAX_RECONNECT_ATTEMPTS = 15
         private const val MAX_SMART_TURN_STEPS = 18
         private const val MAX_CONTINUOUS_STEPS = 250

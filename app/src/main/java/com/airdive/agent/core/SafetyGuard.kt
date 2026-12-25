@@ -43,7 +43,7 @@ object SafetyGuard {
             Regex("\\b${Regex.escape(keyword)}\\b").containsMatchIn(combined)
         }
 
-        if (matched != null && toolName in setOf("tap", "tap_element", "tap_text", "tap_and_type", "long_press", "type_text")) {
+        if (matched != null && toolName in GATED_TOOLS) {
             return RiskAssessment(
                 requiresConfirmation = true,
                 reason = "Action targets \"$matched\" (${label?.ifBlank { toolName } ?: toolName})"
@@ -52,4 +52,18 @@ object SafetyGuard {
 
         return RiskAssessment(false)
     }
+
+    /** Evaluates a list of auto-tap targets (e.g. from watch_screen) against high-risk keywords. */
+    fun evaluateTargets(targets: List<String>): RiskAssessment {
+        for (target in targets) {
+            val res = evaluate("watch_screen", target)
+            if (res.requiresConfirmation) return res
+        }
+        return RiskAssessment(false)
+    }
+
+    private val GATED_TOOLS = setOf(
+        "tap", "tap_element", "tap_text", "tap_and_type", "double_tap",
+        "long_press", "type_text", "press_key", "watch_screen", "repeat_action"
+    )
 }

@@ -1,5 +1,6 @@
 package com.airdive.agent.screen
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import com.airdive.agent.core.OcrScreenMerger
@@ -12,9 +13,8 @@ import kotlin.coroutines.resume
 
 /**
  * Fast, 100% offline on-device OCR powered by bundled ML Kit Latin Text Recognition (~40-80ms).
- * Used automatically when Android's Accessibility tree is sparse (Unity/OpenGL games, WebGL,
- * custom canvases) to extract exact text coordinates, detect canvas loading bars ("Loading 42%"),
- * and power zero-API-call `watch_screen` inside games.
+ * Phase 2.3 upgrade: supports reading directly from an existing in-memory [Bitmap] with zero
+ * JPEG encode/decode round-trip.
  */
 class LocalOcrEngine {
 
@@ -22,26 +22,16 @@ class LocalOcrEngine {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    suspend fun recognizeFromJpegBase64(
-        jpegBase64: String?,
+    /** Direct bitmap OCR — avoids allocating/decoding a JPEG when a Bitmap is already in hand. */
+    suspend fun recognizeFromBitmap(
+        bitmap: Bitmap?,
         timeoutMs: Long = 1200L
     ): List<OcrScreenMerger.OcrItem> {
-        if (jpegBase64.isNullOrBlank()) return emptyList()
-        val bytes = try {
-            Base64.decode(jpegBase64, Base64.DEFAULT)
-        } catch (_: Throwable) {
-            return emptyList()
-        }
-        val bmp = try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        } catch (_: Throwable) {
-            null
-        } ?: return emptyList()
-
-        val w = bmp.width.coerceAtLeast(1)
-        val h = bmp.height.coerceAtLeast(1)
+        if (bitmap == null || bitmap.isRecycled) return emptyList()
+        val w = bitmap.width.coerceAtLeast(1)
+        val h = bitmap.height.coerceAtLeast(1)
         return try {
-            val image = InputImage.fromBitmap(bmp, 0)
+            val image = InputImage.fromBitmap(bitmap, 0)
             withTimeoutOrNull(timeoutMs) {
                 suspendCancellableCoroutine { cont ->
                     recognizer.process(image)
@@ -66,6 +56,26 @@ class LocalOcrEngine {
             } ?: emptyList()
         } catch (_: Throwable) {
             emptyList()
+        }
+    }
+
+    suspend fun recognizeFromJpegBase64(
+        jpegBase64: String?,
+        timeoutMs: Long = 1200L
+    ): List<OcrScreenMerger.OcrItem> {
+        if (jpegBase64.isNullOrBlank()) return emptyList()
+        val bytes = try {
+            Base64.decode(jpegBase64, Base64.DEFAULT)
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        val bmp = try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
+        return try {
+            recognizeFromBitmap(bmp, timeoutMs)
         } finally {
             try {
                 bmp.recycle()

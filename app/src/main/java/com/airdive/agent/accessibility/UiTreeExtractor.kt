@@ -3,6 +3,7 @@ package com.airdive.agent.accessibility
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import com.airdive.agent.core.CoordinateMapper
+import com.airdive.agent.core.EditorGuard
 import com.airdive.agent.core.ElementLabeler
 import com.airdive.agent.core.LoadingDetector
 import kotlin.math.abs
@@ -17,7 +18,8 @@ data class ScreenStateContext(
     val keyboardVisible: Boolean = false,
     val keyboardTopNormY: Int? = null,
     val isLoading: Boolean = false,
-    val loadingReason: String = ""
+    val loadingReason: String = "",
+    val sensitiveRects: List<Rect> = emptyList()
 )
 
 data class UiElement(
@@ -124,6 +126,7 @@ object UiTreeExtractor {
         val interactive = mutableListOf<Candidate>()
         val texts = mutableListOf<Candidate>()
         val seenKeys = HashSet<String>()
+        val sensitiveRects = mutableListOf<Rect>()
         var hasScrollable = false
         var hasVisibleProgressBar = false
         var rootPaneTitle = root.paneTitle?.toString()?.trim().orEmpty()
@@ -155,6 +158,9 @@ object UiTreeExtractor {
                 }
             }
             val onScreen = intersectsScreen && clipped.width() >= 8 && clipped.height() >= 8
+            if (onScreen && (node.isPassword || EditorGuard.isSensitiveInputType(node.inputType))) {
+                sensitiveRects.add(Rect(clipped))
+            }
 
             val supportsClick = node.isClickable || node.isCheckable ||
                 node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
@@ -319,7 +325,8 @@ object UiTreeExtractor {
         val effectiveContext = context.copy(
             windowTitle = effectiveTitle,
             isLoading = loadingSignal.isLoading,
-            loadingReason = loadingSignal.reason
+            loadingReason = loadingSignal.reason,
+            sensitiveRects = sensitiveRects.toList()
         )
         val focusedField = elements.firstOrNull { it.editable && it.focused }
             ?: elements.firstOrNull { it.focused }
@@ -430,5 +437,68 @@ object UiTreeExtractor {
     private fun shortClassName(raw: String?): String {
         if (raw.isNullOrBlank()) return "View"
         return raw.substringAfterLast('.').ifBlank { "View" }
+    }
+
+    /**
+     * Phase 1.3: Ultra-fast, depth-limited loading probe (max 180 nodes / depth 12) used by
+     * `awaitLoadingComplete` and `wait` loops so polling never pays for a full 1,500-node walk.
+     */
+    fun quickLoadingProbe(
+        root: AccessibilityNodeInfo?,
+        screenWidth: Int,
+        screenHeight: Int
+    ): LoadingDetector.LoadingSignal {
+        if (root == null) return LoadingDetector.LoadingSignal(false)
+        val pkg = root.packageName?.toString().orEmpty().ifBlank { "unknown" }
+        val screenRect = Rect(0, 0, screenWidth, screenHeight)
+        var hasProgress = false
+        val texts = mutableListOf<String>()
+        val clickables = mutableListOf<String>()
+        var interactiveCount = 0
+        var visited = 0
+
+        fun probe(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 12 || visited >= 180 || hasProgress) return
+            visited++
+            if (!node.isVisibleToUser) return
+
+            val raw = Rect()
+            node.getBoundsInScreen(raw)
+            val clipped = Rect(raw)
+            val onScreen = clipped.intersect(screenRect)
+            if (onScreen && clipped.width() >= 4 && clipped.height() >= 2 &&
+                LoadingDetector.isProgressClass(node.className?.toString(), node.viewIdResourceName)
+            ) {
+                val range = node.rangeInfo
+                val active = range == null || range.max <= range.min ||
+                    (range.current > range.min && range.current < range.max)
+                if (active) {
+                    hasProgress = true
+                    return
+                }
+            }
+            if (onScreen && clipped.width() >= 8 && clipped.height() >= 8) {
+                val lbl = ownLabel(node)
+                val clickable = node.isClickable || node.isCheckable
+                if (clickable || node.isEditable) {
+                    interactiveCount++
+                    if (lbl.isNotEmpty() && clickables.size < 25) clickables.add(lbl)
+                }
+                if (lbl.isNotEmpty() && texts.size < 25) texts.add(lbl)
+            }
+            for (i in 0 until node.childCount) {
+                probe(node.getChild(i), depth + 1)
+                if (hasProgress) return
+            }
+        }
+
+        probe(root, 0)
+        return LoadingDetector.detect(
+            packageName = pkg,
+            hasVisibleProgressBar = hasProgress,
+            visibleTexts = texts,
+            clickableLabels = clickables,
+            interactiveCount = interactiveCount
+        )
     }
 }

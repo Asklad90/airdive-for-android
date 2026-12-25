@@ -113,9 +113,9 @@ class VoiceTurnCapture(
             val txt = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
             if (txt.isNotEmpty()) {
                 onFinal(txt)
-            } else {
-                scheduleNext(260L)
             }
+            // Always re-arm when not busy/muted so continuous & game runs keep hearing "stop"!
+            scheduleNext(260L)
         }
 
         override fun onError(error: Int) {
@@ -123,5 +123,11 @@ class VoiceTurnCapture(
             val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 700L else 360L
             scheduleNext(delayMs)
         }
+    }
+
+    companion object {
+        /** Pure re-arm decision predicate for unit testing Phase 0.2. */
+        fun shouldRearmAfterResult(running: Boolean, muted: Boolean, busy: Boolean): Boolean =
+            running && !muted && !busy
     }
 }
