@@ -11,8 +11,8 @@ android {
         applicationId = "com.airdive.agent"
         minSdk = 30
         targetSdk = 35
-        versionCode = 29
-        versionName = "5.1.1"
+        versionCode = 30
+        versionName = "5.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

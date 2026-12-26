@@ -334,10 +334,10 @@ class AirDiveSessionService : Service() {
         }
 
         val engine = prefs.engineMode
-        val meta = "AirDive v5.1.1 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
+        val meta = "AirDive v5.1.2 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
         SessionBus.setSessionMeta(meta)
         SessionBus.log(
-            "Starting AirDive v5.1.1 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
+            "Starting AirDive v5.1.2 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
         )
 
         // Attach system-trusted Accessibility canvas (FLAG_NOT_TOUCHABLE + FLAG_KEEP_SCREEN_ON)
@@ -1149,7 +1149,7 @@ class AirDiveSessionService : Service() {
         val textArg = call.args.optString("text")
         // Phase 0.3: Resolve the REAL underlying UI element label under (x,y), element_id, or enter-to-send
         val resolvedElementLabel = when (call.name) {
-            "tap_element" -> acc.findElementById(call.args.optInt("element_id", -1))?.label
+            "tap_element" -> acc.findElementById(parseElementId(call.args))?.label
             "tap", "double_tap", "long_press" -> {
                 if (call.args.has("x") && call.args.has("y")) {
                     acc.findElementAtNormalized(
@@ -1159,8 +1159,8 @@ class AirDiveSessionService : Service() {
                 } else null
             }
             "press_key" -> {
-                val k = call.args.optString("key").lowercase().trim()
-                if (k in setOf("enter", "return", "send")) acc.findVisibleHighRiskActionLabel() else null
+                val k = call.args.optString("key").lowercase().trim().removePrefix("keycode_")
+                if (k in setOf("enter", "return", "send", "search", "go", "done", "submit")) acc.findVisibleHighRiskActionLabel() else null
             }
             else -> null
         }
@@ -1216,7 +1216,7 @@ class AirDiveSessionService : Service() {
             "tap_element" -> ActionLoopGuard.Attempt(
                 tool = call.name,
                 screenSig = beforeSig,
-                targetKey = "el#${call.args.optInt("element_id", -1)}"
+                targetKey = "el#${parseElementId(call.args)}"
             )
             "tap_text" -> ActionLoopGuard.Attempt(
                 tool = call.name,
@@ -1310,7 +1310,7 @@ class AirDiveSessionService : Service() {
 
                 "tap_and_type" -> {
                     val targetLabel = call.args.optString("target_label").ifBlank { null }
-                    val elId = if (call.args.has("element_id")) call.args.optInt("element_id", -1) else null
+                    val elId = if (call.args.has("element_id")) parseElementId(call.args).takeIf { it > 0 } else null
                     val (txt, secretVals) = MemoryLogic.resolve(call.args.optString("text")) { memoryStore.secretValue(it) }
                     val pressEnter = call.args.optBoolean("press_enter", true)
                     val out = if (MemoryLogic.hasPlaceholder(txt)) {
@@ -1323,7 +1323,7 @@ class AirDiveSessionService : Service() {
                     response.put("ok", out.ok).put("detail", safeDetail)
                     out.element?.let { response.put("tapped_element", it.label) }
                     if (!out.ok) response.put("error", safeDetail)
-                    settleMaxMs = if (pressEnter) 1300L else 500L
+                    settleMaxMs = if (pressEnter) 1100L else 420L
                 }
 
                 "tap" -> {
@@ -1358,7 +1358,7 @@ class AirDiveSessionService : Service() {
                 }
 
                 "tap_element" -> {
-                    val elId = call.args.optInt("element_id", -1)
+                    val elId = parseElementId(call.args)
                     val expectedLabel = call.args.optString("label").ifBlank { null }
                     val out = acc.tapElementById(elId, expectedLabel)
                     response.put("ok", out.ok).put("detail", out.detail)
@@ -1888,6 +1888,7 @@ class AirDiveSessionService : Service() {
                 voiceTurnCapture?.setBusy(true)
             }
             try {
+                var preOpenedAppName: String? = null
                 if (!isResuming) {
                     // 1. Try 0-API-call LocalFastPath (including quick screen monitors & repeat loops)
                     if (tryLocalFastPath(effectiveGoal)) {
@@ -1904,16 +1905,19 @@ class AirDiveSessionService : Service() {
                         if (preApp != null) {
                             accNow?.let { acc ->
                                 val (ok, detail) = acc.openAppByName(preApp)
-                                if (ok && !detail.contains("already open", ignoreCase = true)) {
-                                    SessionBus.log("Fast-path pre-opened $preApp ($detail)")
-                                    acc.awaitUiSettled(minMs = 150L, quietMs = 180L, maxMs = 550L)
+                                if (ok) {
+                                    preOpenedAppName = preApp
+                                    if (!detail.contains("already open", ignoreCase = true)) {
+                                        SessionBus.log("Fast-path pre-opened $preApp ($detail)")
+                                        acc.awaitUiSettled(minMs = 150L, quietMs = 180L, maxMs = 550L)
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 // 3. Run Smart Turn REST vision loop (continuous up to 250 steps for games/persistent goals)
-                runSmartTurnGoal(effectiveGoal, initialPlan = resumePlan)
+                runSmartTurnGoal(effectiveGoal, initialPlan = resumePlan, preOpenedApp = preOpenedAppName)
             } finally {
                 if (!userRequestedStop.get() && isSmartTurnActive.get()) {
                     voiceTurnCapture?.setBusy(false)
@@ -2348,7 +2352,17 @@ class AirDiveSessionService : Service() {
         return true
     }
 
-    private suspend fun runSmartTurnGoal(userGoal: String, initialPlan: List<String> = emptyList()) {
+    /** Tolerates both JSON integers (`3`) and model-emitted `#3` string IDs. */
+    private fun parseElementId(args: JSONObject, key: String = "element_id"): Int {
+        val raw = args.optString(key).trim().removePrefix("#")
+        return raw.toIntOrNull() ?: args.optInt(key, -1)
+    }
+
+    private suspend fun runSmartTurnGoal(
+        userGoal: String,
+        initialPlan: List<String> = emptyList(),
+        preOpenedApp: String? = null
+    ) {
         val acc = AirDiveAccessibilityService.instance
         if (acc == null) {
             SessionBus.log("Smart Turn aborted: Accessibility disabled")
@@ -2372,7 +2386,16 @@ class AirDiveSessionService : Service() {
 
         val historyRecords = mutableListOf<SmartTurnClient.TurnRecord>()
         val recordedSteps = mutableListOf<RecipeStore.RecipeStep>()
-        val startPackage = acc.latestSnapshot().packageName
+        if (!preOpenedApp.isNullOrBlank() && !continuousMode && !showMeOnly) {
+            recordedSteps.add(
+                RecipeStore.RecipeStep(
+                    tool = "open_app",
+                    argsJson = JSONObject().put("app_name", preOpenedApp).toString(),
+                    expectScreenChange = false
+                )
+            )
+        }
+        val startPackage = if (!preOpenedApp.isNullOrBlank()) "" else acc.latestSnapshot().packageName
         val goalStartMs = System.currentTimeMillis()
         var activePlan: List<String> = initialPlan.take(5)
         var prevTreeSig: Int? = null

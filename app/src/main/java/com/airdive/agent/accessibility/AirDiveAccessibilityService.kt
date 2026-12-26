@@ -508,7 +508,7 @@ class AirDiveAccessibilityService : AccessibilityService() {
 
         // Detect visible soft keyboard (IME) and where it starts vertically on screen
         val imeWindow = allWindows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
-        var keyboardVisible = activeImePkg != null
+        var keyboardVisible = false
         var keyboardTopNormY: Int? = null
         if (imeWindow != null) {
             val imeRect = Rect()
@@ -1010,21 +1010,21 @@ class AirDiveAccessibilityService : AccessibilityService() {
 
     /** Sends an editor key (enter, backspace, delete, select_all, tab) via Android 13+ IME or node actions. */
     fun pressEditorKey(keyName: String): Boolean {
-        val k = keyName.lowercase().trim()
+        val k = keyName.lowercase().trim().removePrefix("keycode_")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val ime = inputMethod
             val info = ime?.currentInputEditorInfo
             val conn = if (info != null && ime.currentInputStarted) ime.currentInputConnection else null
             if (conn != null && info != null && (allowSensitiveTyping || !EditorGuard.isSensitiveInputType(info.inputType))) {
                 return when (k) {
-                    "enter", "return", "search" -> {
+                    "enter", "return", "search", "go", "done", "submit", "numpad_enter" -> {
                         val action = EditorGuard.resolveImeSubmitAction(info.imeOptions)
                         if (action != null) conn.performEditorAction(action)
                         else sendImeKey(conn, KeyEvent.KEYCODE_ENTER)
                         true
                     }
-                    "backspace" -> { sendImeKey(conn, KeyEvent.KEYCODE_DEL); true }
-                    "delete" -> { sendImeKey(conn, KeyEvent.KEYCODE_FORWARD_DEL); true }
+                    "backspace", "del" -> { sendImeKey(conn, KeyEvent.KEYCODE_DEL); true }
+                    "delete", "forward_del" -> { sendImeKey(conn, KeyEvent.KEYCODE_FORWARD_DEL); true }
                     "select_all", "ctrl+a" -> { conn.performContextMenuAction(android.R.id.selectAll); true }
                     "tab" -> {
                         val action = EditorGuard.resolveTabNavigationAction(info.imeOptions) ?: return false
@@ -1038,7 +1038,8 @@ class AirDiveAccessibilityService : AccessibilityService() {
         val root = findNonSelfRoot() ?: return false
         val focused = findFocusedOrEditableNode(root) ?: return false
         return when (k) {
-            "enter", "return", "search" -> focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            "enter", "return", "search", "go", "done", "submit", "numpad_enter" ->
+                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
             "select_all", "ctrl+a" -> {
                 val len = if (focused.isShowingHintText) 0 else focused.text?.length ?: 0
                 if (len == 0) false else focused.performAction(
@@ -1055,7 +1056,8 @@ class AirDiveAccessibilityService : AccessibilityService() {
 
     /**
      * Compound action: resolve the search/input target, focus it precisely, type, and submit.
-     * Handles both "field is already visible" and "tap a search icon first, then a field appears".
+     * Handles both "field is already visible" and Chrome's NTP fake search box -> real top omnibox
+     * transition by re-querying the live focused editable node after tapping and verifying text entry.
      */
     suspend fun tapAndType(
         targetLabelOrNull: String?,
@@ -1073,7 +1075,6 @@ class AirDiveAccessibilityService : AccessibilityService() {
             target = findElementByText(targetLabelOrNull, preferEditable = true)
         }
         if (target == null) {
-            // No hint: if exactly one text field is visible, that's the one
             target = latestSnapshot().elements.filter { it.editable }.singleOrNull()
         }
 
@@ -1081,10 +1082,39 @@ class AirDiveAccessibilityService : AccessibilityService() {
             val cx = target.bounds.exactCenterX()
             val cy = target.bounds.exactCenterY()
             showTapEffect(cx, cy, target.label)
-            // Real finger touch reliably focuses Compose / WebView / GitHub fields and attaches IME
             dispatchTapPixels(cx, cy, 45L)
-            delay(140L)
-            if (typeText(text, clearFirst = true, pressEnter = pressEnter, target = target.node)) {
+            // Wait up to 550ms for IME or a replacement real EditText (e.g. Chrome NTP -> top omnibox)
+            val focusDeadline = System.currentTimeMillis() + 550L
+            var liveField: AccessibilityNodeInfo? = null
+            while (System.currentTimeMillis() < focusDeadline) {
+                delay(75L)
+                val root = findNonSelfRoot()
+                val focused = root?.let { findFocusedOrEditableNode(it) }
+                val imeReady = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    inputMethod?.currentInputStarted == true &&
+                    inputMethod?.currentInputConnection != null
+                if (focused != null && (focused.isFocused || imeReady)) {
+                    liveField = focused
+                    if (imeReady) break
+                }
+            }
+            val fieldToUse = liveField ?: findNonSelfRoot()?.let { findFocusedOrEditableNode(it) } ?: target.node
+            var typed = typeText(text, clearFirst = true, pressEnter = false, target = fieldToUse)
+
+            // Verify non-secret text actually landed in the live focused field (catches Chrome fake NTP box!)
+            if (typed && !allowSensitiveTyping) {
+                delay(110L)
+                val verifyNode = findNonSelfRoot()?.let { findFocusedOrEditableNode(it) }
+                val currentText = if (verifyNode == null || verifyNode.isShowingHintText) "" else verifyNode.text?.toString().orEmpty()
+                if (verifyNode != null && currentText.isBlank()) {
+                    typed = typeText(text, clearFirst = true, pressEnter = false, target = verifyNode)
+                }
+            }
+            if (typed) {
+                if (pressEnter) {
+                    delay(80L)
+                    pressEditorKey("enter")
+                }
                 return ActionOutcome(true, "Typed \"$text\" into \"${target.label}\"${if (pressEnter) " and submitted" else ""}", target, "ime_or_set_text")
             }
         } else if (target != null) {
@@ -1099,23 +1129,31 @@ class AirDiveAccessibilityService : AccessibilityService() {
                     inputMethod?.currentInputStarted == true &&
                     inputMethod?.currentInputConnection != null
                 if ((field != null || imeReady) &&
-                    typeText(text, clearFirst = true, pressEnter = pressEnter, target = field)
+                    typeText(text, clearFirst = true, pressEnter = false, target = field)
                 ) {
+                    if (pressEnter) {
+                        delay(80L)
+                        pressEditorKey("enter")
+                    }
                     return ActionOutcome(true, "Opened \"${target.label}\", typed \"$text\"${if (pressEnter) " and submitted" else ""}", target, "ime_or_set_text")
                 }
             }
             return ActionOutcome(false, "Tapped \"${target.label}\" but no text field appeared. Look at screen_elements for a [field].", target)
         }
 
-        if (typeText(text, clearFirst = true, pressEnter = pressEnter)) {
+        if (typeText(text, clearFirst = true, pressEnter = false)) {
+            if (pressEnter) {
+                delay(80L)
+                pressEditorKey("enter")
+            }
             return ActionOutcome(true, "Typed \"$text\" into the focused field${if (pressEnter) " and submitted" else ""}", null, "ime_or_set_text")
         }
         return ActionOutcome(false, "No text field found. Tap the search icon first (it is usually a magnifier [tap] element).")
     }
 
     fun pressSystemKey(key: String): Boolean {
-        val k = key.lowercase().trim()
-        if (k in setOf("enter", "return", "search", "backspace", "delete", "select_all", "ctrl+a", "tab")) {
+        val k = key.lowercase().trim().removePrefix("keycode_")
+        if (k in setOf("enter", "return", "search", "go", "done", "submit", "numpad_enter", "backspace", "del", "delete", "forward_del", "select_all", "ctrl+a", "tab")) {
             return pressEditorKey(k)
         }
         if (k == "app_drawer" || k == "spotlight") {
@@ -1138,12 +1176,12 @@ class AirDiveAccessibilityService : AccessibilityService() {
         val action = when (k) {
             "back", "esc", "escape" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME
-            "recents" -> GLOBAL_ACTION_RECENTS
+            "recents", "app_switch" -> GLOBAL_ACTION_RECENTS
             "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
             "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
-            "screenshot", "take_screenshot" -> GLOBAL_ACTION_TAKE_SCREENSHOT
+            "screenshot", "take_screenshot", "sysrq" -> GLOBAL_ACTION_TAKE_SCREENSHOT
             "lock_screen", "lock" -> GLOBAL_ACTION_LOCK_SCREEN
-            "power_menu" -> GLOBAL_ACTION_POWER_DIALOG
+            "power_menu", "power" -> GLOBAL_ACTION_POWER_DIALOG
             "split_screen" -> GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN
             "close_shade" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE

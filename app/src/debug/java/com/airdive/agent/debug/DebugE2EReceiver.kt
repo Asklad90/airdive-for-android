@@ -278,8 +278,11 @@ class DebugE2EReceiver : BroadcastReceiver() {
                 // Save end-of-task JPEG frame for visual inspection
                 saveTaskFrame(context, acc, "live_task_${taskNum}.jpg")
 
-                val passed = outcomeStatus in setOf("done", "recipe_replayed", "uncertain_complete")
-                val summary = "status=$outcomeStatus steps=${stepLogs.size} (vision=$visionSteps, treeOnly=$treeOnlySteps) endPkg=${endSnap.packageName} | ${finalMessage.take(140)}"
+                val queryVerified = if (goal.contains("spiderman", ignoreCase = true)) {
+                    endSnap.summaryText.contains("spiderman", ignoreCase = true)
+                } else true
+                val passed = outcomeStatus in setOf("done", "recipe_replayed", "uncertain_complete") && queryVerified
+                val summary = "status=$outcomeStatus queryOk=$queryVerified steps=${stepLogs.size} (vision=$visionSteps, treeOnly=$treeOnlySteps) endPkg=${endSnap.packageName} | ${finalMessage.take(140)}"
                 record("live_task_${taskNum}", passed, elapsed, "$goal => $summary")
 
                 taskDetails.put(

@@ -939,7 +939,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="24dp"
                     android:gravity="center"
-                    android:text="AirDive 5.1.1 • Artemis Flash Engine"
+                    android:text="AirDive 5.1.2 • Artemis Flash Engine"
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
             </LinearLayout>
