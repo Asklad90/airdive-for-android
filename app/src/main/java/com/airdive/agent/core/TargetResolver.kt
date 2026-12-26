@@ -32,22 +32,55 @@ object TargetResolver {
     private fun normalize(s: String): String =
         s.lowercase().replace(Regex("[^\\p{L}\\p{N} ]"), " ").replace(Regex("\\s+"), " ").trim()
 
+    private fun primaryPart(s: String): String =
+        s.substringBefore(" · ").substringBefore(" - ").trim()
+
     /** 0 = no match, higher = better. */
     fun scoreText(query: String, label: String): Int {
         val q = normalize(query)
         val l = normalize(label)
         if (q.isEmpty() || l.isEmpty()) return 0
         if (l == q) return 100
-        if (l.startsWith("$q ") || l.endsWith(" $q")) return 80
+
+        val queryHasSubtitle = query.contains(" · ")
+        val pq = normalize(primaryPart(query))
+        val pl = normalize(primaryPart(label))
+        if (pq.isNotEmpty() && pl.isNotEmpty()) {
+            if (pl == pq) return 90
+            if (pl.startsWith("$pq ") || pl.endsWith(" $pq")) return 80
+            if (pl.split(" ").any { it == pq }) return 72
+        }
+
+        // If the query is a full composite "Title · Subtitle" label (e.g. from tap_element/recipe),
+        // only match targets whose primary title matches `pq` — never match another row via subtitle words.
+        if (queryHasSubtitle) {
+            if (pq.isNotEmpty() && pl.isNotEmpty()) {
+                if (pl.startsWith(pq)) return 60
+                if (pl.contains(pq)) return 45
+                if (pq.startsWith("$pl ") || (pl.length >= 3 && pl.length * 2 >= pq.length && pq.contains(pl))) {
+                    return 35
+                }
+            }
+            return 0
+        }
+
+        if (l.startsWith("$q ") || l.endsWith(" $q")) return 78
         if (l.split(" ").any { it == q }) return 70
         if (l.startsWith(q)) return 60
         if (l.contains(q)) return 45
-        if (q.contains(l) && l.length >= 3) return 35
-        val qTokens = q.split(" ").filter { it.length >= 2 }.toSet()
-        val lTokens = l.split(" ").filter { it.length >= 2 }.toSet()
-        if (qTokens.isEmpty()) return 0
+        // Reverse containment only counts when `label` matches the primary title (not a buried subtitle word!)
+        if (pq.isNotEmpty() && (pq.startsWith("$l ") || (l.length >= 3 && l.length * 2 >= pq.length && pq.contains(l)))) {
+            return 35
+        }
+        val baseQ = pq.ifEmpty { q }
+        val baseL = pl.ifEmpty { l }
+        val qTokens = baseQ.split(" ").filter { it.length >= 2 }.toSet()
+        val lTokens = baseL.split(" ").filter { it.length >= 2 }.toSet()
+        if (qTokens.isEmpty() || lTokens.isEmpty()) return 0
         val overlap = qTokens.intersect(lTokens).size
-        return if (overlap == 0) 0 else (30 * overlap / qTokens.size).coerceAtLeast(10)
+        if (overlap == 0) return 0
+        val ratio = overlap.toFloat() / maxOf(qTokens.size, 1)
+        return if (ratio >= 0.5f) (30 * overlap / qTokens.size).coerceAtLeast(15) else 0
     }
 
     fun bestTextMatch(query: String, targets: List<Target>, preferEditable: Boolean = false): Target? {
@@ -71,7 +104,9 @@ object TargetResolver {
     /** True if the label the model expected is plausibly the element's current label. */
     fun labelsAgree(expected: String?, actual: String): Boolean {
         if (expected.isNullOrBlank()) return true
-        return scoreText(expected, actual) >= 35 || scoreText(actual, expected) >= 35
+        val expPrimary = primaryPart(expected)
+        val actPrimary = primaryPart(actual)
+        return scoreText(expPrimary, actPrimary) >= 35 || scoreText(actPrimary, expPrimary) >= 35
     }
 
     /**

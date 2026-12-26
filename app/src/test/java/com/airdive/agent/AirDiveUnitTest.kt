@@ -200,9 +200,18 @@ class AirDiveUnitTest {
     fun targetResolver_labelsAgree_guardsStaleElementIds() {
         assertTrue(TargetResolver.labelsAgree("Search", "Search GitHub"))
         assertTrue(TargetResolver.labelsAgree("Repositories", "Repositories"))
+        assertTrue(TargetResolver.labelsAgree("System · Languages, gestures, time, backup", "System · Languages"))
         assertTrue(TargetResolver.labelsAgree(null, "Anything"))
         assertFalse(TargetResolver.labelsAgree("Search", "Notifications"))
         assertFalse(TargetResolver.labelsAgree("Explore", "Sign out"))
+        // Real-device v5.1.2 regression: subtitle word "gestures" inside "System · ..." must NEVER match "Gestures"
+        assertFalse(TargetResolver.labelsAgree("System · Languages, gestures, time, backup", "Gestures"))
+        assertFalse(TargetResolver.labelsAgree("Display · Dark theme, font size", "Dark theme"))
+        val systemSubPage = listOf(
+            TargetResolver.Target(3, "Languages · System languages", 0, 200, 1080, 320, clickable = true, editable = false),
+            TargetResolver.Target(7, "Gestures", 0, 500, 1080, 620, clickable = true, editable = false)
+        )
+        assertNull(TargetResolver.bestTextMatch("System · Languages, gestures, time, backup", systemSubPage))
     }
 
     @Test

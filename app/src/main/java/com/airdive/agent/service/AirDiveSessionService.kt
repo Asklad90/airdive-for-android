@@ -1657,7 +1657,22 @@ class AirDiveSessionService : Service() {
             }
             // v5.1.1 speed fix: Inspect UI tree first. In Smart Turn mode (liveClient == null) without
             // MediaProjection, skip expensive takeScreenshot() (1.03s throttle) on rich changed trees!
-            val snap = acc.inspectScreenElements(forceRefresh = true)
+            var snap = acc.inspectScreenElements(forceRefresh = true)
+            // v5.1.2: Wait briefly when Android is mid-Activity-recreation (e.g. Dark theme toggle or
+            // screen transition) so we don't feed an empty tree that causes double-taps or wasted waits.
+            if (snap.elements.isEmpty() && snap.packageName == "unknown") {
+                val windowDeadline = System.currentTimeMillis() + 1400L
+                while (System.currentTimeMillis() < windowDeadline &&
+                    !userRequestedStop.get() && !isPaused.get() && !userInterruptedBatch.get()
+                ) {
+                    delay(140L)
+                    val retrySnap = acc.inspectScreenElements(forceRefresh = true)
+                    if (retrySnap.elements.isNotEmpty() || retrySnap.packageName != "unknown") {
+                        snap = retrySnap
+                        break
+                    }
+                }
+            }
             val treeChanged = snap.signature != beforeSig
             val sparseForOcr = snap.elements.count { it.interactive } <= 4
             val isLiveMode = liveClient != null
@@ -2336,7 +2351,9 @@ class AirDiveSessionService : Service() {
                     isToolExecuting.set(false)
                 }
             }
-            val verified = outcome.ok && (!step.expectScreenChange || outcome.screenChanged)
+            val postPkg = outcome.postSnap?.packageName.orEmpty()
+            val pkgMatches = step.expectedPackage.isBlank() || postPkg.isBlank() || postPkg == step.expectedPackage
+            val verified = outcome.ok && pkgMatches && (!step.expectScreenChange || outcome.screenChanged)
             if (!verified) {
                 recipeStore.recordReplayOutcome(recipe, succeeded = false)
                 SessionBus.log("Recipe step ${idx + 1}/${recipe.steps.size} (${step.tool}) diverged — handing off to model")
@@ -2704,13 +2721,13 @@ class AirDiveSessionService : Service() {
                 }
 
                 // Phase 3.1: Record verified replayable step
-                if (outcome.ok && !continuousMode && !showMeOnly && stopTool !in setOf("look", "annotate_screen")) {
+                if (outcome.ok && !continuousMode && !showMeOnly && stopTool !in setOf("look", "annotate_screen", "wait")) {
                     recordedSteps.add(
                         RecipeStore.RecipeStep(
                             tool = decision.tool,
                             argsJson = decision.args.toString(),
                             expectedPackage = outcome.postSnap?.packageName.orEmpty(),
-                            expectScreenChange = stopTool != "wait"
+                            expectScreenChange = true
                         )
                     )
                 }

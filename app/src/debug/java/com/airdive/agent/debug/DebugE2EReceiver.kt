@@ -117,9 +117,19 @@ class DebugE2EReceiver : BroadcastReceiver() {
         val t1 = System.currentTimeMillis()
         val matchedOpen = LocalFastPath.match("fire up settings")
         val openAppName = (matchedOpen as? LocalFastPath.Action.OpenApp)?.appName ?: "settings"
-        val (opened, openDetail) = acc.openAppByName(openAppName)
+        var (opened, openDetail) = acc.openAppByName(openAppName)
         delay(1200L)
-        val snapSettings = acc.inspectScreenElements(forceRefresh = true)
+        var snapSettings = acc.inspectScreenElements(forceRefresh = true)
+        if (snapSettings.packageName == "android") {
+            // Cold-boot software-GPU emulator occasionally shows an ANR dialog ("Wait" / "Close app")
+            acc.tapElementByText("Wait")
+            delay(600L)
+            val retry = acc.openAppByName(openAppName)
+            opened = retry.first
+            openDetail = retry.second
+            delay(1400L)
+            snapSettings = acc.inspectScreenElements(forceRefresh = true)
+        }
         val settingsVisible = opened && snapSettings.packageName.contains("settings", ignoreCase = true)
         record(
             "open_settings_fastpath",
@@ -278,11 +288,23 @@ class DebugE2EReceiver : BroadcastReceiver() {
                 // Save end-of-task JPEG frame for visual inspection
                 saveTaskFrame(context, acc, "live_task_${taskNum}.jpg")
 
-                val queryVerified = if (goal.contains("spiderman", ignoreCase = true)) {
-                    endSnap.summaryText.contains("spiderman", ignoreCase = true)
-                } else true
-                val passed = outcomeStatus in setOf("done", "recipe_replayed", "uncertain_complete") && queryVerified
-                val summary = "status=$outcomeStatus queryOk=$queryVerified steps=${stepLogs.size} (vision=$visionSteps, treeOnly=$treeOnlySteps) endPkg=${endSnap.packageName} | ${finalMessage.take(140)}"
+                val semanticVerified = when {
+                    goal.contains("spiderman", ignoreCase = true) ->
+                        endSnap.summaryText.contains("spiderman", ignoreCase = true)
+                    goal.contains("dark theme", ignoreCase = true) -> {
+                        val nightMask = context.resources.configuration.uiMode and
+                            android.content.res.Configuration.UI_MODE_NIGHT_MASK
+                        nightMask == android.content.res.Configuration.UI_MODE_NIGHT_YES ||
+                            endSnap.elements.any { it.label.contains("Dark theme", ignoreCase = true) && it.checked }
+                    }
+                    goal.contains("languages", ignoreCase = true) ->
+                        endSnap.summaryText.contains("System Languages", ignoreCase = true) ||
+                            endSnap.summaryText.contains("Screen: \"Languages\"", ignoreCase = true) ||
+                            endSnap.elements.any { it.label.contains("App languages", ignoreCase = true) }
+                    else -> true
+                }
+                val passed = outcomeStatus in setOf("done", "recipe_replayed", "uncertain_complete") && semanticVerified
+                val summary = "status=$outcomeStatus verified=$semanticVerified steps=${stepLogs.size} (vision=$visionSteps, treeOnly=$treeOnlySteps) endPkg=${endSnap.packageName} | ${finalMessage.take(140)}"
                 record("live_task_${taskNum}", passed, elapsed, "$goal => $summary")
 
                 taskDetails.put(
