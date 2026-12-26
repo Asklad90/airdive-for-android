@@ -21,14 +21,8 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Debug-only ADB E2E benchmark & live-command receiver.
+ * Debug-only ADB E2E benchmark & live multi-task Gemini stress-test receiver.
  * Compiled ONLY in `debug` builds and guarded by `BuildConfig.DEBUG`.
- *
- * Allows a real Android emulator (e.g. GitHub Actions KVM runner) to:
- * 1. Configure Smart Turn / API key / Minimal HUD (`DEBUG_CONFIGURE`)
- * 2. Execute real on-OS accessibility, LocalFastPath, UI tree caching, quickLoadingProbe,
- *    screenshot capture, and instructionEpoch stop benchmarks (`DEBUG_RUN_BENCHMARK`)
- * 3. Send live voice/text commands to AirDiveSessionService (`DEBUG_SEND_COMMAND`)
  */
 class DebugE2EReceiver : BroadcastReceiver() {
 
@@ -40,10 +34,13 @@ class DebugE2EReceiver : BroadcastReceiver() {
             ACTION_SEND_COMMAND -> handleSendCommand(appCtx, intent)
             ACTION_RUN_BENCHMARK -> {
                 val pending = goAsync()
-                val liveGoal = intent.getStringExtra("live_goal").orEmpty().trim()
+                val liveGoalsRaw = intent.getStringExtra("live_goals")
+                    ?.ifBlank { intent.getStringExtra("live_goal") }
+                    .orEmpty()
+                    .trim()
                 scope.launch {
                     try {
-                        runOnDeviceBenchmark(appCtx, liveGoal)
+                        runOnDeviceBenchmark(appCtx, liveGoalsRaw)
                     } catch (t: Throwable) {
                         Log.e(TAG, "Benchmark crashed", t)
                         writeReport(appCtx, JSONObject().put("ok", false).put("error", t.toString()))
@@ -79,7 +76,7 @@ class DebugE2EReceiver : BroadcastReceiver() {
         Log.i(TAG, "Forwarded debug command -> $cmd")
     }
 
-    private suspend fun runOnDeviceBenchmark(context: Context, liveGoal: String) {
+    private suspend fun runOnDeviceBenchmark(context: Context, liveGoalsRaw: String) {
         val results = JSONArray()
         var allPassed = true
 
@@ -155,7 +152,8 @@ class DebugE2EReceiver : BroadcastReceiver() {
         if (targetRow != null) {
             val beforeSig = forcedSnap.signature
             val tapOut = acc.tapElementByText(targetRow)
-            acc.awaitUiSettled(maxMs = 450L)
+            // Software-GPU CI emulators can take ~700ms to render a new Settings sub-screen
+            acc.awaitUiSettled(minMs = 250L, quietMs = 250L, maxMs = 1400L)
             val afterSnap = acc.inspectScreenElements(forceRefresh = true)
             val changed = afterSnap.signature != beforeSig
             record(
@@ -164,11 +162,10 @@ class DebugE2EReceiver : BroadcastReceiver() {
                 System.currentTimeMillis() - t3,
                 "tapped='$targetRow' ok=${tapOut.ok} changed=$changed nodes=${afterSnap.elements.size}"
             )
-            // Navigate back to Settings root
             acc.pressSystemKey("back")
-            delay(500L)
+            delay(600L)
         } else {
-            record("real_settings_tap", false, System.currentTimeMillis() - t3, "No standard Settings row found in ${forcedSnap.elements.take(5).map { it.label }}")
+            record("real_settings_tap", false, System.currentTimeMillis() - t3, "No standard Settings row found")
         }
 
         // 4. Phase 0.1 Hard Gate: ZERO gestures after instructionEpoch bump!
@@ -202,7 +199,7 @@ class DebugE2EReceiver : BroadcastReceiver() {
         val (scrolled, _) = acc.scrollDirection("down", "normal")
         delay(350L)
         val wentHome = acc.pressSystemKey("home")
-        delay(600L)
+        delay(800L)
         val homeSnap = acc.inspectScreenElements(forceRefresh = true)
         record(
             "scroll_and_home",
@@ -211,38 +208,101 @@ class DebugE2EReceiver : BroadcastReceiver() {
             "scrolled=$scrolled wentHome=$wentHome finalPkg=${homeSnap.packageName}"
         )
 
-        // 7. Optional Live Gemini Smart Turn end-to-end test (if GEMINI_API_KEY configured & live_goal passed)
+        // 7. Live Multi-Task Gemini Stress Tests (when GEMINI_API_KEY is configured!)
         val prefs = PrefsManager(context)
-        if (liveGoal.isNotEmpty() && prefs.apiKey.isNotBlank()) {
-            val t7 = System.currentTimeMillis()
-            AirDiveSessionService.start(context, autoHome = false)
-            delay(2000L)
-            val sendIntent = Intent(context, AirDiveSessionService::class.java).apply {
-                action = AirDiveSessionService.ACTION_DEBUG_COMMAND
-                putExtra(AirDiveSessionService.EXTRA_DEBUG_COMMAND, liveGoal)
-            }
-            context.startService(sendIntent)
-            // Poll up to 45s for Smart Turn completion
-            val deadline = System.currentTimeMillis() + 45_000L
-            var sawDone = false
-            while (System.currentTimeMillis() < deadline) {
+        val liveGoals = liveGoalsRaw.split("||").map { it.trim() }.filter { it.isNotEmpty() }
+        if (liveGoals.isNotEmpty() && prefs.apiKey.isNotBlank()) {
+            AirDiveSessionService.start(context, autoHome = true)
+            delay(2500L)
+
+            val taskDetails = JSONArray()
+            for ((idx, goal) in liveGoals.withIndex()) {
+                val taskNum = idx + 1
+                // Return to Home cleanly before each independent task
+                acc.pressSystemKey("home")
                 delay(1000L)
-                val logs = SessionBus.logs.value
-                if (logs.any { it.contains("Smart Turn done") || it.contains("Recipe completed") }) {
-                    sawDone = true
-                    break
+
+                val beforeLogCount = SessionBus.logs.value.size
+                val tTask = System.currentTimeMillis()
+                Log.i(TAG, "[LIVE_TASK_$taskNum] Starting -> $goal")
+                val sendIntent = Intent(context, AirDiveSessionService::class.java).apply {
+                    action = AirDiveSessionService.ACTION_DEBUG_COMMAND
+                    putExtra(AirDiveSessionService.EXTRA_DEBUG_COMMAND, goal)
                 }
-                if (logs.any { it.contains("Smart Turn error:") || it.contains("Smart Turn stuck") }) {
-                    break
+                context.startService(sendIntent)
+
+                val deadline = System.currentTimeMillis() + 95_000L
+                var outcomeStatus = "timeout"
+                var finalMessage = ""
+                while (System.currentTimeMillis() < deadline) {
+                    delay(1000L)
+                    val newLogs = SessionBus.logs.value.drop(beforeLogCount)
+                    val terminal = newLogs.lastOrNull { line ->
+                        line.contains("Smart Turn done") ||
+                            line.contains("Smart Turn uncertain_complete") ||
+                            line.contains("Smart Turn stuck") ||
+                            line.contains("Smart Turn error:") ||
+                            line.contains("Recipe completed cleanly") ||
+                            line.contains("Two consecutive failed/no-effect steps") ||
+                            line.contains("Reached step limit") ||
+                            line.contains("Session budget reached")
+                    }
+                    if (terminal != null) {
+                        outcomeStatus = when {
+                            terminal.contains("Recipe completed cleanly") -> "recipe_replayed"
+                            terminal.contains("Smart Turn done") -> "done"
+                            terminal.contains("Smart Turn uncertain_complete") -> "uncertain_complete"
+                            terminal.contains("Smart Turn stuck") -> "stuck"
+                            terminal.contains("Two consecutive failed") -> "paused_two_failures"
+                            terminal.contains("Reached step limit") -> "step_limit"
+                            terminal.contains("Session budget reached") -> "budget_cap"
+                            else -> "error"
+                        }
+                        finalMessage = terminal
+                        break
+                    }
                 }
+
+                val elapsed = System.currentTimeMillis() - tTask
+                val taskLogs = SessionBus.logs.value.drop(beforeLogCount)
+                val stepLogs = taskLogs.filter { it.contains("Smart Turn step ") }
+                val treeOnlySteps = stepLogs.count { it.contains("tree-only") }
+                val visionSteps = stepLogs.count { it.contains("vision") }
+                val endSnap = acc.inspectScreenElements(forceRefresh = true)
+
+                // Save end-of-task JPEG frame for visual inspection
+                saveTaskFrame(context, acc, "live_task_${taskNum}.jpg")
+
+                val passed = outcomeStatus in setOf("done", "recipe_replayed", "uncertain_complete")
+                val summary = "status=$outcomeStatus steps=${stepLogs.size} (vision=$visionSteps, treeOnly=$treeOnlySteps) endPkg=${endSnap.packageName} | ${finalMessage.take(140)}"
+                record("live_task_${taskNum}", passed, elapsed, "$goal => $summary")
+
+                taskDetails.put(
+                    JSONObject()
+                        .put("task_num", taskNum)
+                        .put("goal", goal)
+                        .put("status", outcomeStatus)
+                        .put("elapsed_ms", elapsed)
+                        .put("steps", stepLogs.size)
+                        .put("vision_steps", visionSteps)
+                        .put("tree_only_steps", treeOnlySteps)
+                        .put("end_package", endSnap.packageName)
+                        .put("logs", JSONArray(taskLogs))
+                )
             }
-            record(
-                "live_gemini_smart_turn",
-                sawDone,
-                System.currentTimeMillis() - t7,
-                "goal='$liveGoal' completed=$sawDone"
-            )
+
             AirDiveSessionService.stop(context)
+            delay(800L)
+            SessionBus.flushSync()
+            val report = JSONObject()
+                .put("ok", allPassed)
+                .put("api_level", android.os.Build.VERSION.SDK_INT)
+                .put("results", results)
+                .put("live_tasks", taskDetails)
+                .put("trace", SessionBus.exportTraceText())
+            writeReport(context, report)
+            Log.i(TAG, "[E2E_COMPLETE] allPassed=$allPassed totalTests=${results.length()}")
+            return
         }
 
         SessionBus.flushSync()
@@ -253,6 +313,18 @@ class DebugE2EReceiver : BroadcastReceiver() {
             .put("trace", SessionBus.exportTraceText())
         writeReport(context, report)
         Log.i(TAG, "[E2E_COMPLETE] allPassed=$allPassed totalTests=${results.length()}")
+    }
+
+    private suspend fun saveTaskFrame(context: Context, acc: AirDiveAccessibilityService, filename: String) {
+        try {
+            val cap = acc.captureScreenFrame(waitIfThrottled = true, drawMarks = false, encodeJpeg = true, keepBitmap = false)
+            val b64 = cap?.jpegBase64 ?: return
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            val outDir = context.getExternalFilesDir(null) ?: context.filesDir
+            outDir.mkdirs()
+            File(outDir, filename).writeBytes(bytes)
+        } catch (_: Exception) {
+        }
     }
 
     private fun writeReport(context: Context, json: JSONObject) {

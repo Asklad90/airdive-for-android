@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       live_goal:
-        description: 'Optional live Gemini task to run on emulator (requires GEMINI_API_KEY repo secret)'
+        description: 'Optional ||-separated live Gemini tasks (defaults to 4-task suite when GEMINI_API_KEY secret is set)'
         required: false
         default: ''
   push:
