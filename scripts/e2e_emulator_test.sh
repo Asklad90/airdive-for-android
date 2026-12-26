@@ -63,10 +63,11 @@ EFFECTIVE_GOALS="${LIVE_GOAL:-$DEFAULT_LIVE_GOALS}"
 
 if [[ -n "${GEMINI_API_KEY:-}" && -n "$EFFECTIVE_GOALS" ]]; then
   echo "Running live goals: $EFFECTIVE_GOALS"
+  GOALS_B64=$(printf '%s' "$EFFECTIVE_GOALS" | base64 | tr -d '\n')
   adb shell am broadcast \
     -a com.airdive.agent.DEBUG_RUN_BENCHMARK \
     -n "$PKG/.debug.DebugE2EReceiver" \
-    --es live_goals "$EFFECTIVE_GOALS"
+    --es live_goals_b64 "$GOALS_B64"
   WAIT_SECS=390
 else
   adb shell am broadcast \

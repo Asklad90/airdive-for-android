@@ -34,10 +34,15 @@ class DebugE2EReceiver : BroadcastReceiver() {
             ACTION_SEND_COMMAND -> handleSendCommand(appCtx, intent)
             ACTION_RUN_BENCHMARK -> {
                 val pending = goAsync()
-                val liveGoalsRaw = intent.getStringExtra("live_goals")
-                    ?.ifBlank { intent.getStringExtra("live_goal") }
-                    .orEmpty()
-                    .trim()
+                val b64Goals = intent.getStringExtra("live_goals_b64").orEmpty().trim()
+                val liveGoalsRaw = if (b64Goals.isNotEmpty()) {
+                    String(android.util.Base64.decode(b64Goals, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+                } else {
+                    intent.getStringExtra("live_goals")
+                        ?.ifBlank { intent.getStringExtra("live_goal") }
+                        .orEmpty()
+                        .trim()
+                }
                 scope.launch {
                     try {
                         runOnDeviceBenchmark(appCtx, liveGoalsRaw)
