@@ -346,8 +346,20 @@ class AirDiveAccessibilityService : AccessibilityService() {
         return snapshot
     }
 
-    /** Phase 1.3: Ultra-fast depth-limited loading probe (max 180 nodes / depth 12) for polling loops. */
+    /** Phase 1.3: Ultra-fast depth-limited loading probe (0ms when cached snapshot is fresh). */
     fun quickLoadingProbe(): com.airdive.agent.core.LoadingDetector.LoadingSignal {
+        val cached = lastSnapshot
+        val now = System.currentTimeMillis()
+        if (cached != null &&
+            lastSnapshotUiTs.get() == lastUiChangeMs.get() &&
+            lastSnapshotGen.get() == inputGeneration.get() &&
+            (now - lastSnapshotAtMs.get()) < 450L
+        ) {
+            return com.airdive.agent.core.LoadingDetector.LoadingSignal(
+                cached.stateContext.isLoading,
+                cached.stateContext.loadingReason
+            )
+        }
         val (w, h) = getScreenSize()
         val root = findNonSelfRoot()
         return UiTreeExtractor.quickLoadingProbe(root, w, h)
@@ -634,7 +646,8 @@ class AirDiveAccessibilityService : AccessibilityService() {
         }
         showTapEffect(pt.x, pt.y, label)
         val ok = dispatchTapPixels(pt.x, pt.y, 45L)
-        return ActionOutcome(ok, "Tapped (${normX.toInt()},${normY.toInt()})", null, "gesture")
+        val detail = if (ok) "Tapped (${normX.toInt()},${normY.toInt()})" else "Aborted (instruction interrupted)"
+        return ActionOutcome(ok, detail, null, "gesture")
     }
 
     /** JoyRide-style crisp double tap (45ms tap + 60ms gap + 45ms tap). */
@@ -643,11 +656,12 @@ class AirDiveAccessibilityService : AccessibilityService() {
         val pt = CoordinateMapper.normToPixel(normX, normY, w, h)
         showTapEffect(pt.x, pt.y, label ?: "Double tap")
         val first = dispatchTapPixels(pt.x, pt.y, 45L)
-        if (!first) return ActionOutcome(false, "Double-tap failed on first tap", null, "gesture")
+        if (!first) return ActionOutcome(false, "Aborted (double-tap interrupted)", null, "gesture")
         delay(60L)
         showTapEffect(pt.x, pt.y, null)
         val second = dispatchTapPixels(pt.x, pt.y, 45L)
-        return ActionOutcome(second, "Double-tapped (${normX.toInt()},${normY.toInt()})", null, "gesture")
+        val detail = if (second) "Double-tapped (${normX.toInt()},${normY.toInt()})" else "Aborted (double-tap interrupted)"
+        return ActionOutcome(second, detail, null, "gesture")
     }
 
     /** Direct pixel tap at normalized (0..1000) coordinates without snapping to background nodes. */
@@ -656,7 +670,8 @@ class AirDiveAccessibilityService : AccessibilityService() {
         val pt = CoordinateMapper.normToPixel(normX, normY, w, h)
         showTapEffect(pt.x, pt.y, label)
         val ok = dispatchTapPixels(pt.x, pt.y, 45L)
-        return ActionOutcome(ok, "Tapped (${normX.toInt()},${normY.toInt()})", null, "gesture_raw")
+        val detail = if (ok) "Tapped (${normX.toInt()},${normY.toInt()})" else "Aborted (instruction interrupted)"
+        return ActionOutcome(ok, detail, null, "gesture_raw")
     }
 
     suspend fun longPressNormalized(normX: Float, normY: Float, durationMs: Long = 600L): Boolean {
