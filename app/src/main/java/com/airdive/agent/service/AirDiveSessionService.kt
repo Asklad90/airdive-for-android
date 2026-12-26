@@ -1223,6 +1223,16 @@ class AirDiveSessionService : Service() {
                 screenSig = beforeSig,
                 targetKey = "txt:${call.args.optString("text").trim()}"
             )
+            "type_text" -> ActionLoopGuard.Attempt(
+                tool = call.name,
+                screenSig = beforeSig,
+                targetKey = "type:${call.args.optString("text").trim().lowercase().hashCode()}"
+            )
+            "tap_and_type" -> ActionLoopGuard.Attempt(
+                tool = call.name,
+                screenSig = beforeSig,
+                targetKey = "tat:${call.args.optString("target_label").trim().lowercase()}:${call.args.optString("text").trim().lowercase().hashCode()}"
+            )
             else -> ActionLoopGuard.Attempt(tool = call.name, screenSig = beforeSig)
         }
         val loopDecision = if (bypassLoopGuard) {
@@ -1231,7 +1241,8 @@ class AirDiveSessionService : Service() {
             loopGuard.checkBeforeAction(attempt)
         }
         if (loopDecision == ActionLoopGuard.Decision.BLOCK_LOOP) {
-            SessionBus.log("Blocked repeat-tap loop on ${call.name}")
+            val loopError = "LOOP_STOPPED: You already repeated this action or 2-step cycle without progress. STOP repeating it! Press press_key('back'), scroll the main list, tap a different element, or declare stuck."
+            SessionBus.log("Blocked repeat/oscillation loop on ${call.name}")
             val freshFrame = captureLiveFrame(acc, waitIfThrottled = false).first
             val snap = acc.inspectScreenElements()
             if (freshFrame != null && liveClient?.sendVideoFrame(freshFrame, priority = true) == true) {
@@ -1246,16 +1257,13 @@ class AirDiveSessionService : Service() {
                     .put("blocked", true)
                     .put("screen_changed", false)
                     .put("active_app", snap.packageName)
-                    .put(
-                        "error",
-                        "LOOP_STOPPED: You already tapped this exact spot repeatedly and the screen did NOT change. STOP tapping here! Either the action is already done, the button is disabled, or try a completely different action (e.g. press_key('enter'), tap_element with a different id, scroll, or stop and wait for the user)."
-                    )
+                    .put("error", loopError)
                     .put("screen_elements", snap.summaryText)
             )
             if (!isPaused.get() && liveClient?.isSessionReady() == true) {
                 SessionBus.update { it.copy(state = SessionState.LISTENING, statusText = "Listening") }
             }
-            return ToolExecOutcome(ok = false)
+            return ToolExecOutcome(ok = false, screenChanged = false, note = loopError, postSnap = snap)
         }
 
         val response = JSONObject()

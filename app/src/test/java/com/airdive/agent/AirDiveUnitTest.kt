@@ -215,6 +215,36 @@ class AirDiveUnitTest {
     }
 
     @Test
+    fun actionLoopGuard_blocksTwoStepOscillationEvenWhenScreenChanges() {
+        val guard = com.airdive.agent.core.ActionLoopGuard()
+        val tapSearch = com.airdive.agent.core.ActionLoopGuard.Attempt("tap", screenSig = 1, normX = 350f, normY = 100f)
+        val typeQuery = com.airdive.agent.core.ActionLoopGuard.Attempt("type_text", screenSig = 2, targetKey = "type:123")
+
+        // Cycle 1: A -> B (screenChanged=true because cursor/IME flickered)
+        assertEquals(com.airdive.agent.core.ActionLoopGuard.Decision.ALLOW, guard.checkBeforeAction(tapSearch))
+        guard.recordAfterAction(tapSearch, screenChanged = true)
+        assertEquals(com.airdive.agent.core.ActionLoopGuard.Decision.ALLOW, guard.checkBeforeAction(typeQuery))
+        guard.recordAfterAction(typeQuery, screenChanged = true)
+
+        // Cycle 2: A -> B
+        assertEquals(com.airdive.agent.core.ActionLoopGuard.Decision.ALLOW, guard.checkBeforeAction(tapSearch))
+        guard.recordAfterAction(tapSearch, screenChanged = true)
+        assertEquals(com.airdive.agent.core.ActionLoopGuard.Decision.ALLOW, guard.checkBeforeAction(typeQuery))
+        guard.recordAfterAction(typeQuery, screenChanged = true)
+
+        // Cycle 3: A -> BLOCKED!
+        assertEquals(com.airdive.agent.core.ActionLoopGuard.Decision.BLOCK_LOOP, guard.checkBeforeAction(tapSearch))
+
+        // Meanwhile, repeated identical taps on changing screens (A -> A -> A) remain ALLOWED
+        guard.reset()
+        repeat(4) { idx ->
+            val nextTap = com.airdive.agent.core.ActionLoopGuard.Attempt("tap", screenSig = idx + 10, normX = 500f, normY = 500f)
+            assertEquals(com.airdive.agent.core.ActionLoopGuard.Decision.ALLOW, guard.checkBeforeAction(nextTap))
+            guard.recordAfterAction(nextTap, screenChanged = true)
+        }
+    }
+
+    @Test
     fun targetResolver_snapPoint_picksSmallestContainingOrNearestWithinRadius() {
         val outerCard = TargetResolver.Target(1, "Repo card", 40, 400, 1040, 800, clickable = true, editable = false)
         val starBtn = TargetResolver.Target(2, "Star", 880, 430, 1000, 520, clickable = true, editable = false)

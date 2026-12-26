@@ -534,7 +534,8 @@ class SmartTurnClient {
             appendLine("- Time-Sensitive / Auto-Hiding UI (e.g. YouTube player controls, transient toolbars): chain trigger + target atomically in ONE call: tap {x: triggerX, y: triggerY, then: [{x: targetX, y: targetY}]}.")
             appendLine("- State-Drift Tolerance: pages finish loading, ads skip, or redirects land while you think. Adapt smoothly to the live screen instead of treating progress as an error; use wait(seconds) for active spinners.")
             appendLine("- Browser image downloads: tap thumbnail to open preview, then long_press(x, y, 700) directly on the preview and tap 'Download image'.")
-            appendLine("- In normal (non-game) tasks, never repeat an action that produced screen_changed=false or was blocked by ActionLoopGuard; choose a different approach or return stuck.")
+            appendLine("- Search fallback: if a search bar stays empty or shows no results after typing once, press_key('back') and scroll the main list directly instead of re-tapping the search bar.")
+            appendLine("- In normal (non-game) tasks, never repeat an action or 2-step cycle that produced no progress or was blocked by ActionLoopGuard; press Back, scroll, or try a different path.")
             appendLine("- Never open Recents or tap 'Clear all' to close the user's apps unless explicitly asked.")
             appendLine("- For normal one-shot tasks, declare done the exact moment the final success criterion is met. For continuous/game tasks, KEEP GOING until the user stops you or the persistent watcher/repeater has been launched.")
             if (allowAllCommands) {
