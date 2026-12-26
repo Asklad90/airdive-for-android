@@ -143,10 +143,12 @@ class Phase3CapabilityTest {
         assertTrue(budget.canSpendModelCall())
         assertEquals(30, budget.currentLimit())
 
-        // Cheap-model routing: tree-only -> Flash-Lite first; visual one-shot -> Flash first
+        // Fast-first routing: routine steps (tree-only, continuous, AND normal vision) use Flash-Lite;
+        // escalate to heavier Flash only when a previous step failed/no-oped!
         assertTrue(SessionBudget.shouldPreferLiteModel(hasScreenshot = false, continuousMode = false))
         assertTrue(SessionBudget.shouldPreferLiteModel(hasScreenshot = true, continuousMode = true))
-        assertFalse(SessionBudget.shouldPreferLiteModel(hasScreenshot = true, continuousMode = false))
+        assertTrue(SessionBudget.shouldPreferLiteModel(hasScreenshot = true, continuousMode = false, escalateFromFailure = false))
+        assertFalse(SessionBudget.shouldPreferLiteModel(hasScreenshot = true, continuousMode = false, escalateFromFailure = true))
 
         assertTrue(SmartTurnClient.orderedPoolFor(preferLite = true).first().contains("lite"))
         assertFalse(SmartTurnClient.orderedPoolFor(preferLite = false).first().contains("lite"))

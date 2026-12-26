@@ -88,15 +88,17 @@ class LiveScreenStreamEngine(
     )
 
     private val active = AtomicBoolean(false)
-    private val gate = PendingFrameGate(minDecodeIntervalMs = 250L)
+    private val gate = PendingFrameGate(minDecodeIntervalMs = 180L)
     private val trailingScheduled = AtomicBoolean(false)
     private val frameLock = Any()
+    private val pendingLock = Any()
 
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var pendingImage: android.media.Image? = null
 
     @Volatile
     private var captureW = 540
@@ -115,9 +117,8 @@ class LiveScreenStreamEngine(
 
     private val trailingDecodeRunnable = Runnable {
         trailingScheduled.set(false)
-        val r = imageReader ?: return@Runnable
-        if (active.get() && gate.hasPendingFrame) {
-            consumeNextImage(r, forceDecode = true)
+        if (active.get()) {
+            decodePendingOrLatestImage(imageReader)
         }
     }
 
@@ -166,9 +167,9 @@ class LiveScreenStreamEngine(
                 }
             }, handler)
 
-            val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
+            val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 3)
             reader.setOnImageAvailableListener({ r ->
-                consumeNextImage(r, forceDecode = false)
+                consumeNextImage(r)
             }, handler)
 
             val vd = mp.createVirtualDisplay(
@@ -214,13 +215,14 @@ class LiveScreenStreamEngine(
             try {
                 handler.removeCallbacks(trailingDecodeRunnable)
                 trailingScheduled.set(false)
+                clearPendingImage()
                 val oldReader = imageReader
                 val vd = virtualDisplay ?: return@post
                 captureW = nextW
                 captureH = nextH
-                val newReader = ImageReader.newInstance(nextW, nextH, PixelFormat.RGBA_8888, 2)
+                val newReader = ImageReader.newInstance(nextW, nextH, PixelFormat.RGBA_8888, 3)
                 newReader.setOnImageAvailableListener({ r ->
-                    consumeNextImage(r, forceDecode = false)
+                    consumeNextImage(r)
                 }, handler)
                 vd.resize(nextW, nextH, densityDpi.coerceAtLeast(160))
                 vd.surface = newReader.surface
@@ -238,26 +240,59 @@ class LiveScreenStreamEngine(
         }
     }
 
-    private fun consumeNextImage(reader: ImageReader, forceDecode: Boolean) {
+    private fun clearPendingImage() {
+        synchronized(pendingLock) {
+            try {
+                pendingImage?.close()
+            } catch (_: Throwable) {
+            }
+            pendingImage = null
+        }
+    }
+
+    private fun consumeNextImage(reader: ImageReader) {
         if (!active.get()) return
         val now = System.currentTimeMillis()
-        if (!forceDecode) {
-            val (decision, waitMs) = gate.onFrameArrived(now, hasExistingBitmap = latestBitmap != null)
-            if (decision == PendingFrameGate.Decision.SCHEDULE_TRAILING) {
-                // Keep the latest image queued in the 2-buffer ImageReader and decode it when throttle clears!
-                if (trailingScheduled.compareAndSet(false, true)) {
-                    workerHandler?.postDelayed(trailingDecodeRunnable, waitMs)
-                }
-                return
-            }
-        }
+        val (decision, waitMs) = gate.onFrameArrived(now, hasExistingBitmap = latestBitmap != null)
 
-        val image = try {
+        val newest = try {
             reader.acquireLatestImage()
         } catch (_: Throwable) {
             null
         } ?: return
 
+        if (decision == PendingFrameGate.Decision.SCHEDULE_TRAILING) {
+            // Drain older frames immediately into our single pending slot (1 of 3 buffers) so
+            // SurfaceFlinger NEVER stalls, while preserving the genuine newest frame!
+            synchronized(pendingLock) {
+                try { pendingImage?.close() } catch (_: Throwable) {}
+                pendingImage = newest
+            }
+            if (trailingScheduled.compareAndSet(false, true)) {
+                workerHandler?.postDelayed(trailingDecodeRunnable, waitMs)
+            }
+            return
+        }
+
+        clearPendingImage()
+        decodeAndPublishImage(newest)
+    }
+
+    private fun decodePendingOrLatestImage(reader: ImageReader?) {
+        if (!active.get()) return
+        val img = synchronized(pendingLock) {
+            val held = pendingImage
+            pendingImage = null
+            held
+        } ?: try {
+            reader?.acquireLatestImage()
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        decodeAndPublishImage(img)
+    }
+
+    private fun decodeAndPublishImage(image: android.media.Image) {
         try {
             val w = captureW
             val h = captureH
@@ -303,7 +338,8 @@ class LiveScreenStreamEngine(
     }
 
     /**
-     * Grabs the most recent decoded frame on demand (~12-15ms):
+     * Grabs the most recent decoded frame on demand (~10-15ms):
+     * - Immediately decodes any held `pendingImage` on demand so callers never wait on the throttle timer.
      * - Masks any [sensitiveRects] (password/PIN fields) before JPEG encoding (Phase 1.5).
      * - Optionally skips JPEG encoding (`encodeJpeg = false`) and/or returns a `Bitmap` copy
      *   for zero-redecode on-device OCR (Phase 2.3/2.4). Caller must recycle `bitmapCopy` if non-null!
@@ -317,6 +353,9 @@ class LiveScreenStreamEngine(
         screenHeight: Int = 0
     ): LiveFrame? {
         if (!active.get()) return null
+        if (gate.hasPendingFrame) {
+            decodePendingOrLatestImage(null)
+        }
         var workingBmp: Bitmap? = null
         return try {
             val outline: ByteArray
@@ -356,6 +395,7 @@ class LiveScreenStreamEngine(
         onStoppedCallback = null
         trailingScheduled.set(false)
         try { workerHandler?.removeCallbacks(trailingDecodeRunnable) } catch (_: Exception) {}
+        clearPendingImage()
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
         try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}

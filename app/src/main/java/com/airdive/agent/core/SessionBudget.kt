@@ -56,10 +56,14 @@ class SessionBudget(initialLimit: Int = DEFAULT_SESSION_LIMIT) {
         const val EXTENSION_INCREMENT = 40
 
         /**
-         * Routes routine text-only (tree-only) or continuous fast-twitch ticks to the cheapest
-         * Flash-Lite model in the pool first.
+         * Routes routine steps (both tree-only and normal vision) to the fastest Flash-Lite model
+         * first for crisp ~1s response times; only escalates to heavier Flash models when a prior
+         * step failed or produced no change (and not in fast-twitch continuous/game mode).
          */
-        fun shouldPreferLiteModel(hasScreenshot: Boolean, continuousMode: Boolean): Boolean =
-            !hasScreenshot || continuousMode
+        fun shouldPreferLiteModel(
+            hasScreenshot: Boolean,
+            continuousMode: Boolean,
+            escalateFromFailure: Boolean = false
+        ): Boolean = continuousMode || !hasScreenshot || !escalateFromFailure
     }
 }

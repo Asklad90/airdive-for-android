@@ -118,7 +118,8 @@ class SmartTurnClient {
         if (geminiApiKey.isNotBlank()) {
             val preferLite = com.airdive.agent.core.SessionBudget.shouldPreferLiteModel(
                 hasScreenshot = !screenshotBase64.isNullOrBlank(),
-                continuousMode = continuousMode
+                continuousMode = continuousMode,
+                escalateFromFailure = treeUnchangedSinceLastStep
             )
             val ordered = orderedPoolFor(preferLite)
             val pool = ordered.filter { (cooldownUntilMs[it] ?: 0L) <= now }
@@ -454,6 +455,7 @@ class SmartTurnClient {
 
         val GEMINI_FREE_POOL = listOf(
             "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite",
             "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemini-3-flash-preview",
