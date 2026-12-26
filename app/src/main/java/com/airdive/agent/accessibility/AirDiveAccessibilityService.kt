@@ -42,6 +42,7 @@ import com.airdive.agent.core.VisualScreenDiff
 import com.airdive.agent.overlay.ActionCanvasView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -1349,7 +1350,7 @@ class AirDiveAccessibilityService : AccessibilityService() {
             lastScreenshotMs.set(System.currentTimeMillis())
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
-                mainExecutor,
+                Dispatchers.Default.asExecutor(),
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val hwBuf = screenshot.hardwareBuffer

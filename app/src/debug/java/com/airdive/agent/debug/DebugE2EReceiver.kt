@@ -33,7 +33,9 @@ class DebugE2EReceiver : BroadcastReceiver() {
             ACTION_CONFIGURE -> handleConfigure(appCtx, intent)
             ACTION_SEND_COMMAND -> handleSendCommand(appCtx, intent)
             ACTION_RUN_BENCHMARK -> {
-                val pending = goAsync()
+                // Do NOT use goAsync() for a multi-minute E2E suite — Android fires a Broadcast ANR
+                // ("AirDive isn't responding") if PendingResult isn't finished within ~60s!
+                // AirDiveAccessibilityService + AirDiveSessionService keep the process alive cleanly.
                 val b64Goals = intent.getStringExtra("live_goals_b64").orEmpty().trim()
                 val liveGoalsRaw = if (b64Goals.isNotEmpty()) {
                     String(android.util.Base64.decode(b64Goals, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
@@ -49,8 +51,6 @@ class DebugE2EReceiver : BroadcastReceiver() {
                     } catch (t: Throwable) {
                         Log.e(TAG, "Benchmark crashed", t)
                         writeReport(appCtx, JSONObject().put("ok", false).put("error", t.toString()))
-                    } finally {
-                        pending.finish()
                     }
                 }
             }
