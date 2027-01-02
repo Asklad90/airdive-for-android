@@ -227,8 +227,41 @@ class DebugE2EReceiver : BroadcastReceiver() {
         val prefs = PrefsManager(context)
         val liveGoals = liveGoalsRaw.split("||").map { it.trim() }.filter { it.isNotEmpty() }
         if (liveGoals.isNotEmpty() && prefs.apiKey.isNotBlank()) {
+            // 7a. Real-device ENGINE_AUTO startup & Free-tier Live cascade benchmark:
+            // Verifies a user starting in default AUTO mode (even with legacy gemini-live-1 saved)
+            // reaches LISTENING (via gemini-4-live or Smart Turn failover) in < 6.5s with zero deadlock!
+            val prevEngine = prefs.engineMode
+            val prevModel = prefs.modelId
+            prefs.engineMode = PrefsManager.ENGINE_AUTO
+            prefs.modelId = "gemini-live-1"
+            val autoLogBase = SessionBus.logs.value.size
+            val tAuto = System.currentTimeMillis()
+            AirDiveSessionService.start(context, autoHome = false)
+            var autoReady = false
+            while (System.currentTimeMillis() - tAuto < 6500L) {
+                delay(120L)
+                val snap = SessionBus.snapshot.value
+                if (snap.state == com.airdive.agent.core.SessionState.LISTENING) {
+                    autoReady = true
+                    break
+                }
+            }
+            val autoElapsed = System.currentTimeMillis() - tAuto
+            val autoSnap = SessionBus.snapshot.value
+            val autoTrace = SessionBus.logs.value.drop(autoLogBase).takeLast(3).joinToString(" ; ")
+            record(
+                "auto_mode_startup_latency",
+                autoReady,
+                autoElapsed,
+                "state=${autoSnap.state} status='${autoSnap.statusText}' | $autoTrace"
+            )
+            AirDiveSessionService.stop(context)
+            delay(600L)
+            prefs.engineMode = prevEngine
+            prefs.modelId = prevModel.takeIf { it != "gemini-live-1" } ?: PrefsManager.DEFAULT_MODEL_ID
+
             AirDiveSessionService.start(context, autoHome = true)
-            delay(2500L)
+            delay(2000L)
 
             val taskDetails = JSONArray()
             for ((idx, goal) in liveGoals.withIndex()) {
@@ -249,9 +282,16 @@ class DebugE2EReceiver : BroadcastReceiver() {
                 val deadline = System.currentTimeMillis() + 95_000L
                 var outcomeStatus = "timeout"
                 var finalMessage = ""
+                var firstActionMs = -1L
                 while (System.currentTimeMillis() < deadline) {
-                    delay(1000L)
+                    delay(400L)
                     val newLogs = SessionBus.logs.value.drop(beforeLogCount)
+                    if (firstActionMs < 0L && newLogs.any {
+                            it.contains("Fast-path pre-opened") || it.contains("Action ->") || it.contains("LocalFastPath")
+                        }
+                    ) {
+                        firstActionMs = System.currentTimeMillis() - tTask
+                    }
                     val terminal = newLogs.lastOrNull { line ->
                         line.contains("Smart Turn done") ||
                             line.contains("Smart Turn uncertain_complete") ||
@@ -304,7 +344,7 @@ class DebugE2EReceiver : BroadcastReceiver() {
                     else -> true
                 }
                 val passed = outcomeStatus in setOf("done", "recipe_replayed", "uncertain_complete") && semanticVerified
-                val summary = "status=$outcomeStatus verified=$semanticVerified steps=${stepLogs.size} (vision=$visionSteps, treeOnly=$treeOnlySteps) endPkg=${endSnap.packageName} | ${finalMessage.take(140)}"
+                val summary = "status=$outcomeStatus verified=$semanticVerified firstAction=${firstActionMs}ms steps=${stepLogs.size} (vision=$visionSteps, treeOnly=$treeOnlySteps) endPkg=${endSnap.packageName} | ${finalMessage.take(140)}"
                 record("live_task_${taskNum}", passed, elapsed, "$goal => $summary")
 
                 taskDetails.put(
@@ -313,6 +353,7 @@ class DebugE2EReceiver : BroadcastReceiver() {
                         .put("goal", goal)
                         .put("status", outcomeStatus)
                         .put("elapsed_ms", elapsed)
+                        .put("first_action_ms", firstActionMs)
                         .put("steps", stepLogs.size)
                         .put("vision_steps", visionSteps)
                         .put("tree_only_steps", treeOnlySteps)

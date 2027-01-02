@@ -18,16 +18,32 @@ object VisionGate {
         continuousMode: Boolean,
         lastStepFailedOrUnchanged: Boolean,
         forceLook: Boolean,
-        hasOverlayOrDialog: Boolean = false
+        hasOverlayOrDialog: Boolean = false,
+        userGoal: String = ""
     ): Boolean {
-        if (stepIndex <= 1) return true
         if (forceLook) return true
         if (continuousMode) return true
         if (interactiveCount <= 4) return true
         if (lastStepFailedOrUnchanged) return true
         if (hasOverlayOrDialog) return true
+        if (stepIndex <= 1) {
+            // If no goal was passed or the tree is thin (<8 interactive nodes) or the goal is
+            // visual/browser-based, attach the screenshot on Step 1; otherwise use instant tree-only!
+            if (userGoal.isBlank() || interactiveCount < 8 || isVisualOrWebGoal(userGoal)) {
+                return true
+            }
+            return false
+        }
         return false
     }
+
+    private val VISUAL_OR_WEB_GOAL_REGEX = Regex(
+        "\\b(image|images|photo|photos|picture|pictures|pic|video|videos|download|color|look|see|read|what|watch|play|game|chrome|browser|web|site|website|google|youtube|instagram|tiktok|camera|gallery|map|maps)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isVisualOrWebGoal(goal: String): Boolean =
+        VISUAL_OR_WEB_GOAL_REGEX.containsMatchIn(goal)
 
     /**
      * Redacts potentially sensitive text payloads (typed input, secrets, URLs with query tokens)

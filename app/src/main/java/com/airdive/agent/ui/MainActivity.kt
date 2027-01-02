@@ -245,9 +245,9 @@ class MainActivity : AppCompatActivity() {
                 title = "Live Model",
                 subtitle = "Choose the Gemini Live model powering voice & vision.",
                 options = listOf(
-                    PickerOption("gemini-live-1", "Gemini Live 1", "Recommended • Fastest flagship + thinking"),
-                    PickerOption("gemini-4-live", "Gemini 4 Live", "Stable GA • Works on Free & Paid tiers"),
-                    PickerOption("gemini-3.8-live", "Gemini 3.8 Live", "Classic fast live (no thinking mode)")
+                    PickerOption("gemini-4-live", "Gemini 4 Live", "Recommended • Fast GA on Free & Paid tiers"),
+                    PickerOption("gemini-live-1", "Gemini Live 1", "Paid API tier • Flagship Live 1 (auto-falls back if free)"),
+                    PickerOption("gemini-3.8-live", "Gemini 3.8 Live", "Classic low-latency Live (no thinking mode)")
                 ),
                 selectedValue = prefs.modelId
             ) { chosen ->

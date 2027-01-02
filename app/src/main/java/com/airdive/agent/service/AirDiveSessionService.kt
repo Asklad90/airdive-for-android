@@ -109,6 +109,8 @@ class AirDiveSessionService : Service() {
     private var hudObserverJob: Job? = null
     private var micObserverJob: Job? = null
     private var reconnectJob: Job? = null
+    private var liveHandshakeWatchdogJob: Job? = null
+    private var liveCommandWatchdogJob: Job? = null
     private var smartTurnJob: Job? = null
     private var persistentTaskJob: Job? = null
     private val activeLiveToolJobs = ConcurrentHashMap<String, Job>()
@@ -142,7 +144,9 @@ class AirDiveSessionService : Service() {
     private val isModelThinking = AtomicBoolean(false)
     private val isSmartTurnActive = AtomicBoolean(false)
     private val isContinuousSmartTurn = AtomicBoolean(false)
+    private val liveEverReadyThisSession = AtomicBoolean(false)
     private val thinkingStartedMs = AtomicLong(0L)
+    private val lastServerActivityMs = AtomicLong(0L)
     private val userRequestedStop = AtomicBoolean(false)
     private val userInterruptedBatch = AtomicBoolean(false)
     private val lastFrameSentMs = AtomicLong(0L)
@@ -150,6 +154,9 @@ class AirDiveSessionService : Service() {
     private val lastUserTranscriptAtMs = AtomicLong(0L)
     private val reconnectAttempts = AtomicInteger(0)
     private val usedHandleOnLastConnect = AtomicBoolean(false)
+
+    @Volatile
+    private var liveModelOverride: String? = null
 
     @Volatile
     private var activeTaskSummary: String? = null
@@ -280,8 +287,11 @@ class AirDiveSessionService : Service() {
         isToolExecuting.set(false)
         isModelThinking.set(false)
         isSmartTurnActive.set(false)
+        liveEverReadyThisSession.set(false)
+        liveModelOverride = null
         smartTurnClient.resetCooldowns()
         thinkingStartedMs.set(0L)
+        lastServerActivityMs.set(0L)
         lastUserSpeechMs.set(0L)
         lastUserTranscriptAtMs.set(0L)
         lastUserTranscript = ""
@@ -296,14 +306,14 @@ class AirDiveSessionService : Service() {
 
         // Start zero-throttle MediaProjection VirtualDisplay live screen stream when granted
         var streamActive = false
-        if (hasProjection && projectionData != null) {
+        if (hasProjection) {
             val dm = resources.displayMetrics
             val (sw, sh) = AirDiveAccessibilityService.instance?.getScreenSize()
                 ?: (dm.widthPixels to dm.heightPixels)
             val engineStream = LiveScreenStreamEngine(applicationContext)
             streamActive = engineStream.start(
                 resultCode = projectionResultCode,
-                data = projectionData,
+                data = projectionData!!,
                 screenWidth = sw,
                 screenHeight = sh,
                 densityDpi = dm.densityDpi,
@@ -334,10 +344,10 @@ class AirDiveSessionService : Service() {
         }
 
         val engine = prefs.engineMode
-        val meta = "AirDive v5.1.2 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
+        val meta = "AirDive v5.2.0 | API ${Build.VERSION.SDK_INT} | engine=$engine | liveStream=$streamActive | model=${prefs.modelId} | mode=${prefs.thinkingLevel} | silent=${!prefs.spokenRepliesEnabled} | allowAll=${prefs.allowAllCommands} | backup=${backupKey.isNotBlank()}"
         SessionBus.setSessionMeta(meta)
         SessionBus.log(
-            "Starting AirDive v5.1.2 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
+            "Starting AirDive v5.2.0 (engine=$engine, liveStream=$streamActive, model=${prefs.modelId}, silent=${!prefs.spokenRepliesEnabled})"
         )
 
         // Attach system-trusted Accessibility canvas (FLAG_NOT_TOUCHABLE + FLAG_KEEP_SCREEN_ON)
@@ -444,16 +454,19 @@ class AirDiveSessionService : Service() {
 
         liveClient = GeminiLiveClient(object : GeminiLiveClient.Listener {
             override fun onConnected() {
-                SessionBus.log("WebSocket open, configuring Gemini Live...")
+                SessionBus.log("WebSocket open, configuring Gemini Live (${effectiveLiveModel()})...")
             }
 
             override fun onSetupComplete() {
                 if (isSmartTurnActive.get()) return
+                liveHandshakeWatchdogJob?.cancel()
+                liveEverReadyThisSession.set(true)
+                lastServerActivityMs.set(System.currentTimeMillis())
                 val wasReconnect = reconnectAttempts.getAndSet(0) > 0
                 reconnectJob?.cancel()
                 SessionBus.log(
                     if (wasReconnect) "Reconnected cleanly! Live voice & screen resumed."
-                    else "Gemini Live ready — streaming voice & screen"
+                    else "Gemini Live ready (${effectiveLiveModel()}) — streaming voice & screen"
                 )
                 if (!isPaused.get()) {
                     SessionBus.update {
@@ -473,6 +486,15 @@ class AirDiveSessionService : Service() {
             }
 
             override fun onEvent(event: GeminiLiveProtocol.ServerEvent) {
+                lastServerActivityMs.set(System.currentTimeMillis())
+                if (event is GeminiLiveProtocol.ServerEvent.ToolCalls ||
+                    event is GeminiLiveProtocol.ServerEvent.OutputTranscript ||
+                    event is GeminiLiveProtocol.ServerEvent.TextPart ||
+                    event is GeminiLiveProtocol.ServerEvent.AudioChunk ||
+                    event is GeminiLiveProtocol.ServerEvent.TurnState
+                ) {
+                    liveCommandWatchdogJob?.cancel()
+                }
                 if (!isSmartTurnActive.get()) {
                     handleServerEvent(event)
                 }
@@ -480,26 +502,42 @@ class AirDiveSessionService : Service() {
 
             override fun onClosed(code: Int, reason: String) {
                 if (userRequestedStop.get() || isSmartTurnActive.get()) return
+                liveHandshakeWatchdogJob?.cancel()
                 SessionBus.log("Socket closed ($code): ${reason.ifBlank { "no reason" }}")
 
-                val isQuotaClosed = isQuotaErrorMessage(reason)
-                val isAuthClosed = reason.contains("API key not valid", ignoreCase = true) ||
-                    reason.contains("PERMISSION_DENIED", ignoreCase = true)
-
-                if (isAuthClosed) {
+                val invalidKey = reason.contains("API key not valid", ignoreCase = true) ||
+                    reason.contains("API_KEY_INVALID", ignoreCase = true)
+                if (invalidKey) {
                     showFatalError("Auth Error", "Invalid Gemini API key — check Preferences.", "Auth error — check API key")
                     return
                 }
-                if (isQuotaClosed) {
+
+                // Instant Free-tier cascade: if paid-only gemini-live-1 rejects before SetupComplete,
+                // immediately switch to Free+Paid GA gemini-4-live (0 backoff delay!).
+                if (!liveEverReadyThisSession.get() && effectiveLiveModel().equals("gemini-live-1", ignoreCase = true)) {
+                    liveModelOverride = "gemini-4-live"
+                    SessionBus.log("gemini-live-1 unavailable on this key — switching immediately to gemini-4-live")
+                    openLiveConnection()
+                    return
+                }
+
+                val isQuotaOrTierClosed = isQuotaErrorMessage(reason) ||
+                    reason.contains("PERMISSION_DENIED", ignoreCase = true) ||
+                    reason.contains("not found", ignoreCase = true) ||
+                    reason.contains("not supported", ignoreCase = true)
+
+                if (isQuotaOrTierClosed || (!liveEverReadyThisSession.get() && prefs.engineMode == PrefsManager.ENGINE_AUTO)) {
                     if (prefs.engineMode == PrefsManager.ENGINE_AUTO) {
-                        SessionBus.log("Gemini Live hit free quota — switching seamlessly to Smart Turn (Flash/Flash-Lite REST, 0 idle burn)!")
-                        activateSmartTurnMode("Live quota full • Switched to Smart Turn")
-                    } else {
+                        SessionBus.log("Gemini Live unavailable/quota — switching seamlessly to Smart Turn (0 idle burn)!")
+                        activateSmartTurnMode("Smart Turn ready")
+                    } else if (isQuotaOrTierClosed) {
                         showFatalError(
-                            "Quota Exceeded",
-                            "Gemini Live quota reached. Switch Engine Mode to Auto or Smart Turn in Preferences.",
-                            "Live quota exceeded"
+                            "Live Unavailable",
+                            "Gemini Live unavailable/quota reached. Switch Engine Mode to Auto or Smart Turn in Preferences.",
+                            "Live unavailable"
                         )
+                    } else {
+                        scheduleReconnect("Connection closed ($code)")
                     }
                     return
                 }
@@ -512,23 +550,33 @@ class AirDiveSessionService : Service() {
 
             override fun onFailure(error: Throwable, detail: String, httpCode: Int?) {
                 if (userRequestedStop.get() || isSmartTurnActive.get()) return
+                liveHandshakeWatchdogJob?.cancel()
                 SessionBus.log("Socket error: $detail")
 
-                val fatalAuth = httpCode in setOf(401, 403) ||
+                val invalidKey = httpCode == 401 ||
                     detail.contains("API key not valid", ignoreCase = true) ||
-                    detail.contains("PERMISSION_DENIED", ignoreCase = true)
+                    detail.contains("API_KEY_INVALID", ignoreCase = true)
 
-                if (fatalAuth) {
+                if (invalidKey) {
                     showFatalError("Auth Error", detail.take(120), "Auth error — check API key")
                     return
                 }
 
-                if (httpCode == 429 || isQuotaErrorMessage(detail)) {
+                if (!liveEverReadyThisSession.get() && effectiveLiveModel().equals("gemini-live-1", ignoreCase = true)) {
+                    liveModelOverride = "gemini-4-live"
+                    SessionBus.log("gemini-live-1 failed on initial connect — trying gemini-4-live immediately")
+                    openLiveConnection()
+                    return
+                }
+
+                if (httpCode == 429 || httpCode == 403 || isQuotaErrorMessage(detail) ||
+                    (!liveEverReadyThisSession.get() && prefs.engineMode == PrefsManager.ENGINE_AUTO)
+                ) {
                     if (prefs.engineMode == PrefsManager.ENGINE_AUTO) {
-                        SessionBus.log("Gemini Live rate-limited — switching to Smart Turn (0 idle burn)!")
-                        activateSmartTurnMode("Live quota full • Switched to Smart Turn")
+                        SessionBus.log("Gemini Live unreachable/rate-limited — switching immediately to Smart Turn!")
+                        activateSmartTurnMode("Smart Turn ready")
                     } else {
-                        showFatalError("Quota Exceeded", detail.take(120), "Quota exceeded")
+                        showFatalError("Live Error", detail.take(120), "Live connection failed")
                     }
                     return
                 }
@@ -544,12 +592,17 @@ class AirDiveSessionService : Service() {
         openLiveConnection()
     }
 
+    private fun effectiveLiveModel(): String =
+        liveModelOverride?.takeIf { it.isNotBlank() } ?: prefs.modelId
+
     private fun isQuotaErrorMessage(msg: String): Boolean {
         val m = msg.lowercase()
         return m.contains("exceeded your current quota") ||
             m.contains("quota") ||
             m.contains("resource_exhausted") ||
             m.contains("billing") ||
+            m.contains("paid") ||
+            m.contains("tier") ||
             m.contains("rate limit")
     }
 
@@ -567,10 +620,10 @@ class AirDiveSessionService : Service() {
         updateErrorNotification(notif)
     }
 
-    private fun liveClientIsEverReady(): Boolean = reconnectAttempts.get() == 0
+    private fun liveClientIsEverReady(): Boolean = liveEverReadyThisSession.get()
 
     private fun openLiveConnection() {
-        if (userRequestedStop.get()) return
+        if (userRequestedStop.get() || isSmartTurnActive.get()) return
         val apiKey = prefs.apiKey
         if (apiKey.isBlank()) return
 
@@ -580,10 +633,22 @@ class AirDiveSessionService : Service() {
             SessionBus.log("Connecting with session resumption handle...")
         }
 
+        val modelToConnect = effectiveLiveModel()
+        liveHandshakeWatchdogJob?.cancel()
+        if (!liveEverReadyThisSession.get() && prefs.engineMode == PrefsManager.ENGINE_AUTO) {
+            liveHandshakeWatchdogJob = serviceScope.launch {
+                delay(4200L)
+                if (!userRequestedStop.get() && !isSmartTurnActive.get() && liveClient?.isSessionReady() != true) {
+                    SessionBus.log("Live WebSocket handshake exceeded 4.2s on mobile network — switching immediately to Smart Turn")
+                    activateSmartTurnMode("Smart Turn ready")
+                }
+            }
+        }
+
         liveClient?.connect(
             apiKey = apiKey,
             setupConfig = GeminiLiveProtocol.SetupConfig(
-                modelId = prefs.modelId,
+                modelId = modelToConnect,
                 voiceName = prefs.voiceName,
                 thinkingLevel = prefs.thinkingLevel,
                 spokenReplies = prefs.spokenRepliesEnabled,
@@ -1268,7 +1333,7 @@ class AirDiveSessionService : Service() {
 
         val response = JSONObject()
         var needsPostState = true
-        var settleMaxMs = if (fastSettle) 150L else 380L
+        var settleMaxMs = if (fastSettle) 120L else 240L
 
         try {
             when (call.name) {
@@ -1277,7 +1342,7 @@ class AirDiveSessionService : Service() {
                     val (ok, detail) = acc.openAppByName(appName)
                     if (ok && !detail.contains("already open", ignoreCase = true)) {
                         acc.awaitLoadingComplete(
-                            maxWaitMs = 6000L,
+                            maxWaitMs = 2500L,
                             onStillLoading = { reason ->
                                 SessionBus.log("Waiting for $appName to finish loading ($reason)...")
                                 SessionBus.update { it.copy(statusText = "Loading app...") }
@@ -1286,7 +1351,7 @@ class AirDiveSessionService : Service() {
                         )
                     }
                     response.put("ok", ok).put("detail", detail)
-                    settleMaxMs = if (detail.contains("already open", ignoreCase = true)) 120L else 500L
+                    settleMaxMs = if (detail.contains("already open", ignoreCase = true)) 80L else 240L
                 }
 
                 "open_url" -> {
@@ -1294,9 +1359,9 @@ class AirDiveSessionService : Service() {
                     val (ok, detail) = acc.openUrl(url)
                     if (ok) {
                         SessionBus.update { it.copy(statusText = "Loading page...") }
-                        delay(1000L)
+                        delay(450L)
                         acc.awaitLoadingComplete(
-                            maxWaitMs = 9000L,
+                            maxWaitMs = 3800L,
                             onStillLoading = { reason ->
                                 SessionBus.log("Waiting for site to load ($reason)...")
                                 SessionBus.update { it.copy(statusText = "Loading page...") }
@@ -1305,7 +1370,7 @@ class AirDiveSessionService : Service() {
                         )
                     }
                     response.put("ok", ok).put("detail", detail)
-                    settleMaxMs = 450L
+                    settleMaxMs = 260L
                 }
 
                 "tap_text" -> {
@@ -1331,7 +1396,7 @@ class AirDiveSessionService : Service() {
                     response.put("ok", out.ok).put("detail", safeDetail)
                     out.element?.let { response.put("tapped_element", it.label) }
                     if (!out.ok) response.put("error", safeDetail)
-                    settleMaxMs = if (pressEnter) 1100L else 420L
+                    settleMaxMs = if (pressEnter) 750L else 260L
                 }
 
                 "tap" -> {
@@ -1655,7 +1720,7 @@ class AirDiveSessionService : Service() {
             // Phase 1.3/1.4: Use depth-limited quickLoadingProbe before waiting patiently on spinners/loads
             if (call.name != "wait" && acc.quickLoadingProbe().isLoading) {
                 acc.awaitLoadingComplete(
-                    maxWaitMs = 8000L,
+                    maxWaitMs = 3200L,
                     onStillLoading = { reason ->
                         SessionBus.log("Waiting for load to finish ($reason)...")
                         SessionBus.update { it.copy(statusText = "Loading...") }
@@ -1804,6 +1869,10 @@ class AirDiveSessionService : Service() {
         if (userRequestedStop.get()) return
         if (!isSmartTurnActive.compareAndSet(false, true)) return
 
+        liveHandshakeWatchdogJob?.cancel()
+        liveHandshakeWatchdogJob = null
+        liveCommandWatchdogJob?.cancel()
+        liveCommandWatchdogJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         screenLoopJob?.cancel()
@@ -1870,14 +1939,24 @@ class AirDiveSessionService : Service() {
         AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
 
         SessionBus.log(if (fromVoice) "Voice (SmartTurn) -> $command" else "Text (SmartTurn) -> $command")
-        SessionBus.update { it.copy(userCaption = command) }
 
         if (PersistentTaskRules.isStopTaskCommand(command, hasActiveContinuousOrPersistentTask())) {
+            SessionBus.update { it.copy(userCaption = command) }
             val stopped = stopPersistentTask(command)
             if (!stopped) {
                 SessionBus.update { it.copy(agentCaption = "No active task running") }
             }
             return
+        }
+
+        // 0ms visual acknowledgment so the orb & HUD respond the instant the user speaks or presses Send
+        SessionBus.update {
+            it.copy(
+                state = SessionState.THINKING,
+                statusText = "Working...",
+                userCaption = command,
+                agentCaption = "Working on it..."
+            )
         }
 
         // Phase 0.5 & 3.2: Resume an incomplete durable task (survives restarts/reconnects) when user says "continue"
@@ -1926,13 +2005,15 @@ class AirDiveSessionService : Service() {
                     if (!hasRecipe) {
                         val preApp = VoiceFastPath.detectPreOpenApp(effectiveGoal, isFinal = false)
                         if (preApp != null) {
+                            SessionBus.update {
+                                it.copy(state = SessionState.ACTING, statusText = "Opening $preApp", agentCaption = "Opening $preApp...")
+                            }
                             accNow?.let { acc ->
                                 val (ok, detail) = acc.openAppByName(preApp)
                                 if (ok) {
                                     preOpenedAppName = preApp
                                     if (!detail.contains("already open", ignoreCase = true)) {
                                         SessionBus.log("Fast-path pre-opened $preApp ($detail)")
-                                        acc.awaitUiSettled(minMs = 150L, quietMs = 180L, maxMs = 550L)
                                     }
                                 }
                             }
@@ -2444,7 +2525,7 @@ class AirDiveSessionService : Service() {
                 if (acc.quickLoadingProbe().isLoading) {
                     carriedOutcome = null
                     acc.awaitLoadingComplete(
-                        maxWaitMs = 7000L,
+                        maxWaitMs = if (step == 1) 1500L else 3200L,
                         onStillLoading = { reason ->
                             SessionBus.log("Waiting for screen to finish loading ($reason)...")
                             SessionBus.update {
@@ -2490,7 +2571,8 @@ class AirDiveSessionService : Service() {
                         continuousMode = continuousMode,
                         lastStepFailedOrUnchanged = lastStepFailedOrUnchanged,
                         forceLook = forceLookNextStep,
-                        hasOverlayOrDialog = snap.stateContext.isDialogOrOverlay
+                        hasOverlayOrDialog = snap.stateContext.isDialogOrOverlay,
+                        userGoal = userGoal
                     )
                     if (needImage && reusable.postFrame == null) {
                         val pack = captureLiveFramePack(
@@ -2517,7 +2599,8 @@ class AirDiveSessionService : Service() {
                         continuousMode = continuousMode,
                         lastStepFailedOrUnchanged = lastStepFailedOrUnchanged,
                         forceLook = forceLookNextStep,
-                        hasOverlayOrDialog = snap.stateContext.isDialogOrOverlay
+                        hasOverlayOrDialog = snap.stateContext.isDialogOrOverlay,
+                        userGoal = userGoal
                     )
                     if (needImage || sparseForOcr) {
                         val pack = captureLiveFramePack(
@@ -2898,6 +2981,13 @@ class AirDiveSessionService : Service() {
             handleSmartTurnCommand(text, fromVoice = false)
             return
         }
+        // Never drop a user command if Live WebSocket is still connecting or reconnecting!
+        if (liveClient?.isSessionReady() != true && prefs.engineMode == PrefsManager.ENGINE_AUTO) {
+            SessionBus.log("Live socket not ready when command arrived — executing immediately via Smart Turn")
+            activateSmartTurnMode("Smart Turn ready")
+            handleSmartTurnCommand(text, fromVoice = false)
+            return
+        }
         val now = System.currentTimeMillis()
         lastUserTranscriptAtMs.set(now)
         lastUserTranscript = text
@@ -2905,16 +2995,66 @@ class AirDiveSessionService : Service() {
         loopGuard.reset()
         AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
         SessionBus.log("Text -> $text")
-        SessionBus.update { it.copy(userCaption = text) }
+        SessionBus.update {
+            it.copy(
+                state = SessionState.THINKING,
+                statusText = "Working...",
+                userCaption = text,
+                agentCaption = "Working on it..."
+            )
+        }
         serviceScope.launch {
-            // Try 0-API-call LocalFastPath first even in Live mode!
-            if (tryLocalFastPath(text)) return@launch
-            captureLiveFrame(AirDiveAccessibilityService.instance, waitIfThrottled = false).first?.let {
+            // 1. Try 0-API-call LocalFastPath first even in Live mode!
+            if (tryLocalFastPath(text)) {
+                if (!isPaused.get() && liveClient?.isSessionReady() == true) {
+                    SessionBus.update { it.copy(state = SessionState.LISTENING, statusText = "Listening") }
+                }
+                return@launch
+            }
+            val acc = AirDiveAccessibilityService.instance
+            // 2. Try 0-API-call saved Recipe Replay!
+            if (acc != null && !PersistentTaskRules.isContinuousOrGameGoal(text) &&
+                !PersistentTaskRules.isShowMeIntent(text) && tryReplayRecipe(text, acc)
+            ) {
+                if (!isPaused.get() && liveClient?.isSessionReady() == true) {
+                    SessionBus.update { it.copy(state = SessionState.LISTENING, statusText = "Listening") }
+                }
+                return@launch
+            }
+            // 3. Speculative app pre-open so target app is already up before Gemini responds
+            val preApp = VoiceFastPath.detectPreOpenApp(text, isFinal = false)
+            if (preApp != null && acc != null) {
+                val (ok, detail) = acc.openAppByName(preApp)
+                if (ok && !detail.contains("already open", ignoreCase = true)) {
+                    SessionBus.log("Fast-path pre-opened $preApp ($detail)")
+                }
+            }
+            captureLiveFrame(acc, waitIfThrottled = false, retryIfBlank = false).first?.let {
                 if (liveClient?.sendVideoFrame(it, priority = true) == true) {
                     lastFrameSentMs.set(System.currentTimeMillis())
                 }
             }
-            liveClient?.sendText(text)
+            val sentAtMs = System.currentTimeMillis()
+            val sent = liveClient?.sendText(text) == true
+            if (!sent && prefs.engineMode == PrefsManager.ENGINE_AUTO) {
+                activateSmartTurnMode("Smart Turn ready")
+                handleSmartTurnCommand(text, fromVoice = false)
+                return@launch
+            }
+            // 4. Mobile 4G half-open WebSocket watchdog: if zero server packets arrive in 5.5s, fail over!
+            if (sent && prefs.engineMode == PrefsManager.ENGINE_AUTO) {
+                liveCommandWatchdogJob?.cancel()
+                liveCommandWatchdogJob = serviceScope.launch {
+                    delay(5500L)
+                    if (!userRequestedStop.get() && !isPaused.get() && !isSmartTurnActive.get() &&
+                        lastServerActivityMs.get() < sentAtMs && !isToolExecuting.get()
+                    ) {
+                        SessionBus.log("Live WebSocket stalled for 5.5s on mobile network — failing over command to Smart Turn")
+                        activateSmartTurnMode("Smart Turn ready")
+                        handleSmartTurnCommand(text, fromVoice = false)
+                    }
+                }
+            }
         }
     }
 
@@ -2944,6 +3084,10 @@ class AirDiveSessionService : Service() {
     private fun cleanupSession() {
         // Phase 0.1 & 0.4: Unified teardown used by normal stop AND showFatalError()
         AirDiveAccessibilityService.instance?.bumpInstructionEpoch()
+        liveHandshakeWatchdogJob?.cancel()
+        liveHandshakeWatchdogJob = null
+        liveCommandWatchdogJob?.cancel()
+        liveCommandWatchdogJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         smartTurnJob?.cancel()

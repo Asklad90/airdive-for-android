@@ -1246,24 +1246,20 @@ class AirDiveAccessibilityService : AccessibilityService() {
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return try {
             startActivity(launchIntent)
-            // Wait patiently until the app is in front AND past splash/loading screens
-            val deadline = System.currentTimeMillis() + 5500L
+            // Return swiftly as soon as the target app window attaches (max 1.8s instead of 5.5s!)
+            val deadline = System.currentTimeMillis() + 1800L
             var inFrontSinceMs = 0L
             while (System.currentTimeMillis() < deadline) {
-                awaitUiSettled(minMs = 120L, quietMs = 180L, maxMs = 600L)
-                val snap = inspectScreenElements()
+                awaitUiSettled(minMs = 55L, quietMs = 100L, maxMs = 260L)
+                val snap = inspectScreenElements(forceRefresh = true)
                 if (snap.packageName == targetPkg) {
                     if (inFrontSinceMs == 0L) inFrontSinceMs = System.currentTimeMillis()
                     val interactiveCount = snap.elements.count { it.interactive }
                     if (!snap.stateContext.isLoading && interactiveCount >= 2) {
                         return true to "Opened $label and it is ready"
                     }
-                    // For OpenGL/Unity games with 0-1 accessibility nodes, allow at least 2.5s of splash/boot
-                    // before returning so AirDive doesn't immediately tap a boot logo.
-                    if (!snap.stateContext.isLoading && interactiveCount <= 1 &&
-                        System.currentTimeMillis() - inFrontSinceMs >= 2600L
-                    ) {
-                        return true to "Opened $label (game/canvas booting — check screenshot and wait() if still loading)"
+                    if (System.currentTimeMillis() - inFrontSinceMs >= 750L) {
+                        return true to "Opened $label (check screen and wait() if still loading)"
                     }
                 }
             }

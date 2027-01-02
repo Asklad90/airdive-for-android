@@ -82,8 +82,31 @@ class V5TrustAndFreshnessTest {
             )
         )
 
-        // Step 1 always attaches
+        // Step 1 without goal attaches conservatively; rich native app goal skips image upload on Step 1!
         assertTrue(VisionGate.shouldAttachScreenshot(1, 12, false, false, false, false))
+        assertFalse(
+            VisionGate.shouldAttachScreenshot(
+                stepIndex = 1,
+                interactiveCount = 10,
+                continuousMode = false,
+                lastStepFailedOrUnchanged = false,
+                forceLook = false,
+                hasOverlayOrDialog = false,
+                userGoal = "Open Settings, go to Display, and turn on Dark theme"
+            )
+        )
+        // Step 1 on visual/browser tasks still attaches screenshot
+        assertTrue(
+            VisionGate.shouldAttachScreenshot(
+                stepIndex = 1,
+                interactiveCount = 10,
+                continuousMode = false,
+                lastStepFailedOrUnchanged = false,
+                forceLook = false,
+                hasOverlayOrDialog = false,
+                userGoal = "Open Chrome, search Spiderman, and go to Images"
+            )
+        )
         // Sparse canvas / WebGL / game always attaches
         assertTrue(VisionGate.shouldAttachScreenshot(3, 3, false, false, false, false))
         // Continuous / game mode always attaches
@@ -94,6 +117,52 @@ class V5TrustAndFreshnessTest {
         assertTrue(VisionGate.shouldAttachScreenshot(3, 12, false, false, true, false))
         // Dialog / popup overlay -> attach
         assertTrue(VisionGate.shouldAttachScreenshot(3, 12, false, false, false, true))
+    }
+
+    @Test
+    fun v52_lowLatencyConfigs_thinkingMinimalClientContentAndPartialRescue() {
+        // 1. Default Live model is Free+Paid GA gemini-4-live (avoiding Paid-only gemini-live-1 startup stalls)
+        assertEquals("gemini-4-live", com.airdive.agent.data.PrefsManager.DEFAULT_MODEL_ID)
+
+        // 2. Live typed commands send clientContent with turnComplete=true for instant execution without VAD lag
+        val textMsg = JSONObject(com.airdive.agent.live.GeminiLiveProtocol.buildTextInputMessage("open settings"))
+        val cc = textMsg.getJSONObject("clientContent")
+        assertTrue(cc.getBoolean("turnComplete"))
+        assertEquals("open settings", cc.getJSONArray("turns").getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text"))
+
+        // 3. SmartTurnClient explicitly disables multi-second dynamic thinking by default
+        val g3Cfg = com.airdive.agent.turn.SmartTurnClient.buildFastGenerationConfig("gemini-3.5-flash-lite", escalateReasoning = false)
+        assertEquals("MINIMAL", g3Cfg.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+        assertEquals(1024, g3Cfg.getInt("maxOutputTokens"))
+
+        val g3PreviewCfg = com.airdive.agent.turn.SmartTurnClient.buildFastGenerationConfig("gemini-3-flash-preview", escalateReasoning = false)
+        assertEquals("MINIMAL", g3PreviewCfg.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+
+        val g25Cfg = com.airdive.agent.turn.SmartTurnClient.buildFastGenerationConfig("gemini-2.5-flash", escalateReasoning = false)
+        assertEquals(0, g25Cfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+
+        // 4. Non-thought part extractor skips `"thought": true` parts and grabs the real JSON decision
+        val rawWithThought = JSONObject().put(
+            "candidates",
+            org.json.JSONArray().put(
+                JSONObject().put(
+                    "content",
+                    JSONObject().put(
+                        "parts",
+                        org.json.JSONArray()
+                            .put(JSONObject().put("thought", true).put("text", "Let me inspect the UI tree..."))
+                            .put(JSONObject().put("text", """{"tool":"tap_element","args":{"element_id":3,"label":"Display"}}"""))
+                    )
+                )
+            )
+        ).toString()
+        val extracted = com.airdive.agent.turn.SmartTurnClient.extractNonThoughtCandidateText(rawWithThought)
+        assertTrue(extracted.startsWith("{\"tool\":\"tap_element\""))
+
+        // 5. VoiceTurnCapture partial rescue accepts clear commands and rejects stray single filler syllables
+        assertTrue(VoiceTurnCapture.isActionablePartial("stop"))
+        assertTrue(VoiceTurnCapture.isActionablePartial("open chrome and search spiderman"))
+        assertFalse(VoiceTurnCapture.isActionablePartial("uh"))
     }
 
     @Test

@@ -148,7 +148,8 @@ class PrefsManager(context: Context) {
         const val ENGINE_LIVE_ONLY = "LIVE_ONLY"
 
         const val DEFAULT_ENGINE_MODE = ENGINE_AUTO
-        const val DEFAULT_MODEL_ID = "gemini-live-1"
+        // gemini-4-live is Stable GA on BOTH Free and Paid API keys (gemini-live-1 requires Paid tier)
+        const val DEFAULT_MODEL_ID = "gemini-4-live"
         const val DEFAULT_VOICE = "Aoede"
         // MINIMAL uses Gemini Live's fast direct path (~0.4s latency) without multi-second background thinking lag
         const val DEFAULT_THINKING_LEVEL = "MINIMAL"
@@ -158,8 +159,8 @@ class PrefsManager(context: Context) {
         const val DEFAULT_BACKUP_MODEL_ID = "google/gemma-4-31b-it:free"
 
         val PRESET_MODELS = listOf(
-            "gemini-live-1",
             "gemini-4-live",
+            "gemini-live-1",
             "gemini-3.8-live"
         )
 

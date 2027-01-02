@@ -270,9 +270,14 @@ AUTO-EXECUTE ALL COMMANDS (ENABLED BY USER):
     }
 
     fun buildTextInputMessage(text: String): String {
+        val turn = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", text)))
         return JSONObject().put(
-            "realtimeInput",
-            JSONObject().put("text", text)
+            "clientContent",
+            JSONObject()
+                .put("turns", JSONArray().put(turn))
+                .put("turnComplete", true)
         ).toString()
     }
 

@@ -52,15 +52,20 @@ class SmartTurnClient {
     )
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(9, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(11, TimeUnit.SECONDS)
         .build()
 
     private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
 
+    @Volatile
+    private var stickyFastModel: String? = null
+
     fun resetCooldowns() {
         cooldownUntilMs.clear()
+        stickyFastModel = null
     }
 
     /** Cancellable OkHttp execution: immediately aborts the underlying socket call on Stop/cancel. */
@@ -113,7 +118,11 @@ class SmartTurnClient {
         val now = System.currentTimeMillis()
         var lastError = "No API key configured"
         var sawQuota = false
-        val scrubbedHistory = scrubHistoryTurns(historyRecords, maxImagesToKeep = 1)
+        // Only attach a historical screenshot in continuous/game mode; normal app navigation only needs text outcomes!
+        val scrubbedHistory = scrubHistoryTurns(
+            historyRecords,
+            maxImagesToKeep = if (continuousMode) 1 else 0
+        )
 
         if (geminiApiKey.isNotBlank()) {
             val preferLite = com.airdive.agent.core.SessionBudget.shouldPreferLiteModel(
@@ -121,7 +130,13 @@ class SmartTurnClient {
                 continuousMode = continuousMode,
                 escalateFromFailure = treeUnchangedSinceLastStep
             )
-            val ordered = orderedPoolFor(preferLite)
+            val baseOrdered = orderedPoolFor(preferLite)
+            val sticky = stickyFastModel
+            val ordered = if (sticky != null && preferLite && sticky in baseOrdered) {
+                listOf(sticky) + baseOrdered.filterNot { it == sticky }
+            } else {
+                baseOrdered
+            }
             val pool = ordered.filter { (cooldownUntilMs[it] ?: 0L) <= now }
                 .ifEmpty { ordered }
 
@@ -143,20 +158,35 @@ class SmartTurnClient {
                     appQuirksHint = appQuirksHint,
                     showMeOnly = showMeOnly
                 )
-                if (res.ok) return res
+                if (res.ok) {
+                    if (model.contains("lite", ignoreCase = true) || stickyFastModel == null) {
+                        stickyFastModel = model
+                    }
+                    return res
+                }
 
                 lastError = res.error ?: "Gemini REST error on $model"
-                if (res.isQuotaError) {
+                if (stickyFastModel == model) stickyFastModel = null
+
+                val invalidKey = lastError.contains("401") ||
+                    lastError.contains("API key not valid", ignoreCase = true) ||
+                    lastError.contains("API_KEY_INVALID", ignoreCase = true)
+                if (invalidKey) {
+                    break
+                } else if (res.isQuotaError) {
                     sawQuota = true
                     cooldownUntilMs[model] = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
-                } else if (lastError.contains("404") || lastError.contains("not found", ignoreCase = true)) {
-                    cooldownUntilMs[model] = System.currentTimeMillis() + NOT_FOUND_COOLDOWN_MS
                 } else if (
-                    lastError.contains("401") ||
+                    lastError.contains("404") ||
                     lastError.contains("403") ||
-                    lastError.contains("API key not valid", ignoreCase = true)
+                    lastError.contains("not found", ignoreCase = true) ||
+                    lastError.contains("requires prior", ignoreCase = true)
                 ) {
-                    break
+                    // Model deprecated or gated on this key (e.g. gemini-2.5-flash-lite without prior 2.5 history)
+                    cooldownUntilMs[model] = System.currentTimeMillis() + NOT_FOUND_COOLDOWN_MS
+                } else {
+                    // Timeout, 5xx, or truncated non-JSON -> cool down for 75s so next step doesn't stall again!
+                    cooldownUntilMs[model] = System.currentTimeMillis() + TRANSIENT_FAILURE_COOLDOWN_MS
                 }
             }
         }
@@ -226,37 +256,37 @@ class SmartTurnClient {
         appQuirksHint: String = "",
         showMeOnly: Boolean = false
     ): TurnDecision {
-        val contents = JSONArray()
-        for (rec in scrubbedHistory) {
-            val histParts = JSONArray().apply {
-                val histText = buildString {
-                    appendLine("# OBSERVATION [${rec.clockLabel}] (Step ${rec.step})")
-                    if (rec.screenHeader.isNotBlank()) appendLine(rec.screenHeader)
-                    if (rec.screenshotBase64 == null) appendLine("[Historical frame scrubbed]")
-                }.trim()
-                put(JSONObject().put("text", histText))
-                if (!rec.screenshotBase64.isNullOrBlank()) {
-                    put(
-                        JSONObject().put(
-                            "inline_data",
-                            JSONObject().put("mime_type", "image/jpeg").put("data", rec.screenshotBase64)
-                        )
-                    )
+        // Single-turn compact user payload: avoids multi-turn thoughtSignature 400 errors on
+        // Gemini 3 MINIMAL thinking AND halves prompt prefill overhead!
+        val lastOutcome = scrubbedHistory.lastOrNull()?.outcomeSummary.orEmpty()
+        val compactHistorySummary = if (scrubbedHistory.isEmpty()) {
+            ""
+        } else {
+            buildString {
+                appendLine("Recent Steps:")
+                for (rec in scrubbedHistory.takeLast(5)) {
+                    appendLine("- Step ${rec.step} [${rec.clockLabel}]: ${rec.outcomeSummary}")
                 }
-            }
-            contents.put(JSONObject().put("role", "user").put("parts", histParts))
-            contents.put(
-                JSONObject()
-                    .put("role", "model")
-                    .put("parts", JSONArray().put(JSONObject().put("text", rec.modelJson)))
-            )
+            }.trim()
         }
 
-        val lastOutcome = scrubbedHistory.lastOrNull()?.outcomeSummary.orEmpty()
         val liveParts = JSONArray().apply {
-            put(
-                JSONObject().put(
-                    "text",
+            val prevFrame = scrubbedHistory.lastOrNull { !it.screenshotBase64.isNullOrBlank() }?.screenshotBase64
+            if (!prevFrame.isNullOrBlank()) {
+                put(JSONObject().put("text", "[Previous game/canvas frame for motion comparison:]"))
+                put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject().put("mime_type", "image/jpeg").put("data", prevFrame)
+                    )
+                )
+            }
+            val turnText = buildString {
+                if (compactHistorySummary.isNotEmpty()) {
+                    appendLine(compactHistorySummary)
+                    appendLine()
+                }
+                append(
                     buildUserTurnText(
                         userGoal = userGoal,
                         stepIndex = stepIndex,
@@ -271,7 +301,8 @@ class SmartTurnClient {
                         showMeOnly = showMeOnly
                     )
                 )
-            )
+            }
+            put(JSONObject().put("text", turnText))
             if (!screenshotBase64.isNullOrBlank()) {
                 put(
                     JSONObject().put(
@@ -281,7 +312,12 @@ class SmartTurnClient {
                 )
             }
         }
-        contents.put(JSONObject().put("role", "user").put("parts", liveParts))
+        val contents = JSONArray().put(JSONObject().put("role", "user").put("parts", liveParts))
+
+        val genConfig = buildFastGenerationConfig(
+            model = model,
+            escalateReasoning = treeUnchanged && !continuousMode
+        )
 
         val payload = JSONObject()
             .put(
@@ -289,13 +325,7 @@ class SmartTurnClient {
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", buildSystemPrompt(allowAllCommands) + memoryBlock)))
             )
             .put("contents", contents)
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.1)
-                    .put("maxOutputTokens", 420)
-                    .put("responseMimeType", "application/json")
-            )
+            .put("generationConfig", genConfig)
 
         val req = Request.Builder()
             .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
@@ -317,20 +347,13 @@ class SmartTurnClient {
                         isQuotaError = isQuota
                     )
                 }
-                val text = JSONObject(raw)
-                    .optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    .orEmpty()
+                val text = extractNonThoughtCandidateText(raw)
                 parseDecisionJson(text, modelUsed = model)
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            TurnDecision(ok = false, modelUsed = model, error = e.message ?: "Network error")
+            TurnDecision(ok = false, modelUsed = model, error = "$model timeout/network: ${e.message ?: "failed"}")
         }
     }
 
@@ -451,23 +474,84 @@ class SmartTurnClient {
     companion object {
         private val MEDIA_JSON = "application/json; charset=utf-8".toMediaType()
         private const val QUOTA_COOLDOWN_MS = 65_000L
+        private const val TRANSIENT_FAILURE_COOLDOWN_MS = 75_000L
         private const val NOT_FOUND_COOLDOWN_MS = 30 * 60_000L
 
         val GEMINI_FREE_POOL = listOf(
             "gemini-3.5-flash-lite",
-            "gemini-2.5-flash-lite",
-            "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemini-3-flash-preview",
-            "gemini-2.5-flash"
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite"
         )
 
-        /** Phase 3.6: Routes cheap tree-only / continuous ticks to Flash-Lite first; visual one-shots prefer Flash first. */
+        /** Phase 3.6: Routes cheap tree-only / continuous ticks to Flash-Lite first; escalates to Flash on retry. */
         fun orderedPoolFor(preferLite: Boolean): List<String> {
             if (preferLite) return GEMINI_FREE_POOL
             val nonLite = GEMINI_FREE_POOL.filter { !it.contains("lite", ignoreCase = true) }
             val lite = GEMINI_FREE_POOL.filter { it.contains("lite", ignoreCase = true) }
             return nonLite + lite
+        }
+
+        /**
+         * Explicit low-latency thinking configuration per Gemini model family:
+         * - Gemini 3.x (`3.5-flash-lite`, `3.6-flash`, `3-flash-preview`): uses `thinkingLevel = "MINIMAL"`
+         *   by default (instead of default MEDIUM/HIGH dynamic thinking up to 8,192 tokens!), escalating to
+         *   `"LOW"` only when retrying an unchanged screen.
+         * - Gemini 2.5 (`2.5-flash`, `2.5-flash-lite`): uses numeric `thinkingBudget = 0` (256 on retry).
+         */
+        fun buildFastGenerationConfig(model: String, escalateReasoning: Boolean = false): JSONObject {
+            val m = model.trim().lowercase()
+            val cfg = JSONObject()
+                .put("temperature", 0.1)
+                .put("maxOutputTokens", 1024)
+                .put("responseMimeType", "application/json")
+            when {
+                m.contains("gemini-2.5") -> {
+                    cfg.put(
+                        "thinkingConfig",
+                        JSONObject().put("thinkingBudget", if (escalateReasoning) 256 else 0)
+                    )
+                }
+                m.contains("gemini-3") -> {
+                    val minSupported = !m.contains("3.8") && !m.contains("3.7") && !m.contains("pro")
+                    val level = when {
+                        escalateReasoning -> "LOW"
+                        minSupported -> "MINIMAL"
+                        else -> "LOW"
+                    }
+                    cfg.put(
+                        "thinkingConfig",
+                        JSONObject().put("thinkingLevel", level)
+                    )
+                }
+            }
+            return cfg
+        }
+
+        /** Extracts the JSON answer part while skipping any intermediate `"thought": true` parts. */
+        fun extractNonThoughtCandidateText(rawJson: String): String {
+            val parts = try {
+                JSONObject(rawJson)
+                    .optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+            } catch (_: Exception) {
+                null
+            } ?: return ""
+            var fallback = ""
+            var answer = ""
+            for (i in 0 until parts.length()) {
+                val p = parts.optJSONObject(i) ?: continue
+                val txt = p.optString("text").trim()
+                if (txt.isEmpty()) continue
+                fallback = txt
+                if (!p.optBoolean("thought", false)) {
+                    answer = txt
+                }
+            }
+            return answer.ifEmpty { fallback }
         }
 
         fun formatSessionClock(elapsedMs: Long): String {
